@@ -123,6 +123,10 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
         M1StreamNode *s = weakSelf;
         if (!s) return;
         if (!s.streaming || s.lastControlArrivalMs <= 0) return;
+        // 进入 STREAMING 后的前 15s 是 host 建屏 / 守护进程握手窗口：控制交付队列
+        // 会被 dispatch_sync(displayTxQueue) 独占 8–10s，心跳只是排在后面而非链路
+        // 已死（14/13 重跑 soak 实测每轮都误判一次）。宽限期内不判静默。
+        if (s.streamStartMs > 0 && M1StreamNowMs() - s.streamStartMs < 15000) return;
         double gapMs = M1StreamNowMs() - s.lastControlArrivalMs;
         if (gapMs <= 8000) return;
         fprintf(stderr, "  [%s] 控制面静默 %.1fs，判定控制链路失效\n",
