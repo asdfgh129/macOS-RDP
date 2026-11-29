@@ -128,6 +128,8 @@ typedef NS_ENUM(NSInteger, M1QuicState) {
 
 // 服务端 TLS 指纹（对端证书 SHA-256，小写 hex）。配对层用它做 TOFU。
 @property (nonatomic, readonly, nullable) NSString *peerCertificateSHA256;
+// 最后一次失败原因（含 nw_error domain/code），让上层能把真实握手错误透出。
+@property (nonatomic, readonly, nullable) NSError *failError;
 
 // 指纹钉死（D-02/TOFU）：设置后 verifyPeer=YES 时，握手必须与这串完全一致才放行。
 // 只在 start 之前设置有效。

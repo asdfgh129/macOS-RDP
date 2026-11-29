@@ -77,6 +77,58 @@ bash Scripts/build.sh VeilRD                    # 出客户端（含 --ref-barco
 本机双物理屏 + 3440×1440 源屏是不利条件，**不外推到 13/14**。
 14×13 的 72h soak 结束后按上面的 `inband-client` 在两台独立机器上补 1080p。
 
+## 4.1 14×13 跨机补测执行单（soak 结束后再做）
+
+**前提（必须逐条确认，否则数值不可信）**
+
+1. 72h soak 已结束、14 上 `veild-host-agent` 与 13 上 `soak-client.sh` 都已退出；
+   `lsof -nP -iUDP:46600` 在 14 上无监听。占用测试机前需用户确认。
+2. 两端同一 commit，均已构建：`bash M1-Skeleton/build_stream_probe.sh`、
+   `bash Scripts/build.sh VeilRD`、`bash Scripts/tests/a02/build.sh`。
+3. 14（Sonoma 14.5 / 1920×1080）**从 GUI Terminal 启动** host（ssh 直起拿不到屏幕录制 TCC）；
+   13（Ventura 13.6.7）跑客户端。前置 `stream_probe --preflight`：`locked=0 capture=1`，
+   黑屏用 `caffeinate -d -u -t 300` 叫醒，不要尝试注入解锁。
+4. 两端墙钟差由控制通道 `time-sync` 估计；结算时看 `client.json` 的 `clockOffsetUs`，
+   不做人工时钟同步。
+
+**14（host）侧：镜像模式采物理主屏，让帧头带 SCK 显示时刻**
+
+```bash
+# 在 14 的 GUI Terminal 里；DISPLAY_ID 用 stream_probe --list 取物理主屏
+cd ~/macOS-RDP
+caffeinate -d -u -t 300 &
+./Scripts/tests/a02/a02_clock --display <DISPLAY_ID> --hold 90 &
+M1_CAPTURE_RESOLUTION=best ./M1-Skeleton/stream_probe --host \
+  --port 46600 --mirror --display <DISPLAY_ID> \
+  --spec 1920x1080 --width 1920 --height 1080 --fps 30 \
+  --wait-ms 60000 --duration-ms 80000 \
+  --identity .state/rdp-identity.p12 --out /tmp/a02-host.json
+# 记录启动横幅里的 host 指纹（用 14 上证书算）
+openssl x509 -in .state/rdp-identity.crt -outform DER | shasum -a 256
+```
+
+**13（client）侧：只跑客户端，主判据自动结算**
+
+```bash
+cd ~/macOS-RDP
+bash Scripts/tests/a02/run.sh inband-client \
+  --host 192.168.34.212 --port 46600 \
+  --fingerprint <上面 14 的 host 指纹> \
+  --spec 1920x1080 --seconds 60 \
+  --outdir /tmp/a02-14x13-1080p-r1
+# 再跑一轮 r2（换 outdir）；两轮都保留 client.json / client.log / 日志中的 clockOffsetUs
+```
+
+**判定与留证**
+
+- 脚本 `VERDICT` 用 `client.json` 的 `presentP50Ms ≤ 50ms`；同时记录 `presentP95Ms`、
+  `framesCompleted/Decoded/Rendered`、`clockOffsetUs`。p50 贴线但 p95 抖动时写"未稳定达标"，
+  不写成稳定 PASS（Tahoe 本机 1080p 的教训，§4）。
+- 结果按 OS 分栏写入 `docs/RESULTS-BY-OS.md` 的 Sonoma host × Ventura client 段落，
+  并注明 host 为 14.5/iMac20,1、client 为 13.6.7/iMac17,1、LAN 直连；
+  **不外推到 Tahoe 或其它版本**。
+- 若 14 的 host 被动过（重启 agent/换屏/锁屏），在报告里写明，并先恢复物理屏再测。
+
 ## 5. 双钟模式的已知限制（详见 RESULTS §5.51）
 
 * 同屏环回 → 镜中镜：流里嵌套整块主屏，`A02LargestComponent` 选中主屏直出的大条码 ⇒ 假值 100ms。

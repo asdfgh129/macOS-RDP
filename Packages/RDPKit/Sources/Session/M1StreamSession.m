@@ -261,9 +261,12 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
     double t0 = M1StreamNowMs();
     [t start];
     if (![t waitUntilReadyTimeoutMs:timeoutMs]) {
-        if (error) *error = [NSError errorWithDomain:@"M1StreamSession" code:2
-            userInfo:@{NSLocalizedDescriptionKey:
-                [NSString stringWithFormat:@"握手未在 %ums 内完成", timeoutMs]}];
+        NSString *detail = t.failError.localizedDescription;
+        if (detail.length == 0) {
+            detail = [NSString stringWithFormat:@"握手未在 %ums 内完成", timeoutMs];
+        }
+        *error = [NSError errorWithDomain:@"M1StreamSession" code:2
+            userInfo:@{NSLocalizedDescriptionKey: detail}];
         return NO;
     }
     self.handshakeMs = M1StreamNowMs() - t0;
@@ -359,12 +362,15 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
                     dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0) {
                 if (self.streaming && self.error == nil) return YES;
                 if (self.error) {
-                    printf("  [%s] 本次尝试失败：%s（继续等待重试）\n",
+                    printf("  [%s] 本次尝试失败：%s（交上层清理后继续等待重试）\n",
                            self.isHost ? "host" : "client",
                            self.error.localizedDescription.UTF8String ?: "unknown");
                     if (self.onAttemptFailed) self.onAttemptFailed();
                     fflush(stdout);
-                    self.error = nil;
+                    // 关键：不能在内部吞掉错误无限循环。返回 NO 让 AgentRunServe 的
+                    // 失败分支执行 prepareForNextSession / failedAttempts / 熔断，
+                    // 否则 5 次熔断永远不触发，失败连接对象也没有机会被清理。
+                    return NO;
                 }
                 continue;
             }
@@ -461,6 +467,11 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
     if (self.streaming) {
         self.streaming = NO;
         [self notifySessionClosedOnce];
+    } else if (transport == self.streamConn && transport != self.listener) {
+        // 握手/接入失败的连接只挂在 streamConn 上。不清掉它，下一轮失败时
+        // 旧 nw_connection 既不 cancel 也不释放，socket 会一条条累积。
+        self.streamConn = nil;
+        [transport cancel];
     }
     dispatch_semaphore_signal(self.readySem);
     dispatch_semaphore_signal(self.streamingSem);

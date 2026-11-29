@@ -22,9 +22,19 @@ echo "=== soak-host $(date '+%F %T') | $(sw_vers -productVersion) / $(sysctl -n 
 HOST_PROCS="veild-host-agent WindowServer"
 for extra in ${EXTRA//,/ }; do HOST_PROCS="$HOST_PROCS $extra"; done
 
+# agent 会派生 guardian 子进程（同进程名、PID 更大）；pgrep -n 会采到 guardian，
+# 让「主 agent 是否消失/重启」的判定失真。主 agent 是最早启动的那个（PID 最小）。
+pick_pid() {
+    if [ "$1" = "veild-host-agent" ]; then
+        pgrep -x "$1" 2>/dev/null | sort -n | head -1
+    else
+        pgrep -n -x "$1" 2>/dev/null || true
+    fi
+}
+
 sample() {
     for name in $HOST_PROCS; do
-        p=$(pgrep -n -x "$name" || true)
+        p=$(pick_pid "$name")
         [ -z "$p" ] && continue
         # ps 的字段带前导空格，用 awk 取，别用 ${line%% *}（会取到空串）。
         vals=$(ps -o %cpu=,rss= -p "$p" 2>/dev/null | awk '{print $1","$2}')
@@ -39,7 +49,7 @@ LAST_AGENT_PID=""
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     sample
     now=$(date +%s)
-    agent_pid=$(pgrep -n -x veild-host-agent || echo "")
+    agent_pid=$(pick_pid veild-host-agent)
     if [ -z "$agent_pid" ]; then
         echo "$now,agent_missing," >> "$OUT/host-events.csv"
     elif [ "$agent_pid" != "$LAST_AGENT_PID" ]; then

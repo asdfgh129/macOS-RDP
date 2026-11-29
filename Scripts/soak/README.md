@@ -12,7 +12,7 @@
 |---|---|---|
 | `soak-client.sh` | client | 循环起 `VeilRD --connect --reconnect` 会话（每轮 30min），落每轮 JSON + 日志 + RSS 采样；自带 `caffeinate -d -i -u` 防屏睡 |
 | `soak-host.sh` | host | 每 60s 采 `veild-host-agent` / `WindowServer`（+ `SOAK_EXTRA_PROCS`）的 CPU+RSS，每 10min 记 WindowServer PID，agent 消失/重生记事件 |
-| `analyze-soak.py` | 任意 | 汇总：会话数、重连、丢帧率、控制面最大间隔、内存斜率、WindowServer 是否重启过 |
+| `analyze-soak.py` | 任意 | 汇总：JSON 轮次 + **按 `client-*.log` 统计成功/失败轮次**、重连、丢帧率、控制面最大间隔、内存斜率、WindowServer 是否重启过；任一轮握手失败即 `总判定: FAIL` |
 
 ## 前置条件（缺一项 soak 就会给出假结论）
 
@@ -41,8 +41,11 @@ bash Scripts/soak/soak-client.sh --host 192.168.34.212 --port 46600 --fp <FP_HEX
 收尾 + 出报告：
 
 ```bash
-python3 Scripts/soak/analyze-soak.py /tmp/veilrd-soak /tmp/veil-soak
+python3 Scripts/soak/analyze-soak.py /tmp/veilrd-soak /tmp/veild-soak
 ```
+
+> JSON 只在客户端正常退出时落盘；握手失败轮次没有 JSON，不能拿 JSON 数当会话数。
+> 脚本会同时扫描 `client-*.log`，以「日志轮次 / 成功 / 失败」为会话成败判据。
 
 ## 判据（DESIGN NFR-06）
 
@@ -51,3 +54,5 @@ python3 Scripts/soak/analyze-soak.py /tmp/veilrd-soak /tmp/veil-soak
 - 丢帧率不随时间恶化；控制面最大间隔 < 8000ms（熔断阈值）
 - 任何 SPI 挂起 8s 内熔断：日志中出现 `显示配置事务` 超时后进程不得再发起显示事务
 - `host-events.csv` 里 `agent_missing` / `agent_restarted` 应为 0 条（无人值守可靠性）
+- 客户端日志轮次应有失败 0 条（成功数 ≈ 日志轮次数）；`总判定` 必须是 PASS
+- 注意：`soak-host.sh` 用 `pgrep -n -x veild-host-agent` 采样，若同时存在 guardian 子进程会采到 guardian；此时 RSS 斜率与 `host-events.csv` 不能证明主 agent 存活，需结合 `/tmp/veild-host.log` 复核

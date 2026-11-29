@@ -34,7 +34,13 @@ static NSString *M1DescribeNWError(nw_error_t e) {
     if (!e) return @"(no error)";
     nw_error_domain_t d = nw_error_get_error_domain(e);
     int code = (int)nw_error_get_error_code(e);
-    NSString *dom = (d == nw_error_domain_posix) ? @"posix" : @"dns";
+    NSString *dom;
+    switch (d) {
+        case nw_error_domain_posix: dom = @"posix"; break;
+        case nw_error_domain_dns:   dom = @"dns";   break;
+        case nw_error_domain_tls:   dom = @"tls";   break;
+        default: dom = [NSString stringWithFormat:@"domain%u", (unsigned)d]; break;
+    }
     CFErrorRef cf = nw_error_copy_cf_error(e);
     NSString *detail = cf ? [(__bridge NSError *)cf localizedDescription] : nil;
     if (cf) CFRelease(cf);
@@ -700,11 +706,18 @@ static double M1QuicMonotonicMs(void) {
                 break;
             case nw_connection_state_failed:
                 [strong transitionFailed:M1QuicErr(M1QuicErrorConnectionFailed,
-                    [NSString stringWithFormat:@"连接失败：%d",
-                     e ? (int)nw_error_get_error_code(e) : -1])];
+                    [NSString stringWithFormat:@"连接失败：%@ peer=%@",
+                     M1DescribeNWError(e), strong.peerDescription ?: @"?"])];
+                // 失败态必须显式 cancel+nil：只转状态会让 nw_connection 一直被 self.conn
+                // 持有，每次失败重试都留下一条 socket（72h soak 实测 2556 条）。
+                [strong releaseConnection];
                 break;
             case nw_connection_state_cancelled:
                 if (strong.state != M1QuicStateFailed) strong.state = M1QuicStateCancelled;
+                // C-17.27 只覆盖了 failed/cancel，漏了系统自己走到 cancelled 的情况：
+                // 不 rearm 的话 parent.acceptedConnection 永远非空，后续重试全被丢。
+                [strong rearmParentListener];
+                [strong releaseConnection];
                 [strong.readyCond lock];
                 [strong.readyCond broadcast];
                 [strong.readyCond unlock];
@@ -735,6 +748,14 @@ static double M1QuicMonotonicMs(void) {
         }
 }
 
+// 失败/取消态都要断开并释放底层连接对象：nw_connection 不会在 dealloc 时可靠地
+// 关闭 UDP socket，只丢引用会让每次失败重试泄漏一条连接（72h soak 实测 2556 条）。
+- (void)releaseConnection {
+    nw_connection_t dead = self.conn;
+    self.conn = nil;
+    if (dead) nw_connection_cancel(dead);
+}
+
 // 入站连接结束后清掉父对象的 acceptedConnection，允许新的客户端重连。
 // 单客户端模型原本只认第一条连接：第一次握手失败后，后续所有重试都会被直接 cancel。
 - (void)rearmParentListener {
@@ -751,10 +772,7 @@ static double M1QuicMonotonicMs(void) {
         nw_listener_cancel(self.listener);
         self.listener = nil;
     }
-    if (self.conn) {
-        nw_connection_cancel(self.conn);
-        self.conn = nil;
-    }
+    [self releaseConnection];
     [self.acceptedConnection cancel];
     [self.sendLock lock];
     [self.sendPending removeAllObjects];

@@ -379,7 +379,16 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
             // 显示保留给下一次接入复用（销毁再建会弄坏 VD 注册）。这里只需
             // 与显示事务串行地确认旧管线已停，避免它还在往死连接推帧。
             dispatch_sync(displayTxQueue, ^{
-                printf("  [独占] 接入失败，虚拟屏保留待复用\n");
+                char cmd[160];
+                snprintf(cmd, sizeof(cmd),
+                         "lsof -nP -iUDP:%u 2>/dev/null | wc -l", (unsigned)port);
+                int sockets = -1;
+                FILE *pipe = popen(cmd, "r");
+                if (pipe) {
+                    if (fscanf(pipe, "%d", &sockets) != 1) sockets = -1;
+                    pclose(pipe);
+                }
+                printf("  [独占] 接入失败，虚拟屏保留待复用（UDP socket 数=%d）\n", sockets);
                 fflush(stdout);
             });
         };

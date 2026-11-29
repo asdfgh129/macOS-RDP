@@ -2040,6 +2040,8 @@ host json: sessionMode=exclusive-keep-main c09Status=skipped-keep-main sessionRe
 - 首轮确认：host `STREAMING`、client `STREAMING`，13 侧落 JSON/日志/RSS 采样。
 - 判据与收尾：`python3 Scripts/soak/analyze-soak.py /tmp/veilrd-soak /tmp/veild-soak`（含 agent 消失/重生事件判定）。
 - **窗口约束**：这 72h 内 14/13 不要做别的测试、不要强制退出那两个 Terminal 窗口（soak 进程挂在里面），也不要重启——一重启计时就作废。
+- **中期只读核查（2026-11-29 18:5x，未动两端任何进程）**：驱动仍在跑（13 第 9116 轮 `code=0`、14 RSS 采样持续更新），**但会话几乎全失败**——13 侧 `client-*.log` 共 9150 份，仅 1 份有 `收齐/重组完成`，9149 份为「握手未在 15000ms 内完成」；`client-*.json` 只有首轮 1 份。14 侧 `/tmp/veild-host.log` 记录 `已接受连接` 11 次、`TLS_CONNECTED` 3 次，后续多为 `连接失败：-9858（继续等待重试）` / `[独占] 接入失败，虚拟屏保留待复用`；主 agent PID 962 与 guardian PID 1217 并存，`host-rss.csv` 的 `pgrep -n -x` 采到的是 guardian，`host-events.csv` 全空**不能证明主 agent 健康**。同时 `lsof -nP -iUDP:46600` 显示 2556 个到 13 的连接 socket，存在连接对象不回收的嫌疑（未在本轮改动/验证）。
+- **由此修正分析口径**：`analyze-soak.py` 原只看 `client-*.json`，会把上述情况误报成「1 轮 PASS」；已改为同时扫描 `client-*.log` 统计成功/失败轮次并输出 `总判定: FAIL`，host agent 多 PID 时给出复核提示，默认 host 目录改为 `/tmp/veild-soak`。11-30 的报告任务已同步更新口径。**NFR-06 中期判据为不通过**，本轮 soak 不能算有效 72h 连续会话证据；根因与重跑需用户另行决定。
 
 **E. 本轮踩到的脚本坑（已修）**
 
