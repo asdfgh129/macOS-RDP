@@ -683,8 +683,21 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
     NSUInteger sessionsServed = 0, failedAttempts = 0;
     while (maxSessions == 0 || sessionsServed < maxSessions) {
         if (![host waitForStreamingTimeoutMs:waitMs]) {
+            if (waitMs == 0) {
+                // 无限等待模式：NO 只可能来自一次接入失败（握手/会话错误）。
+                // 不能因为异步收尾抢先清掉 host.error 就误判成「无客户端」退出，
+                // 否则 launcher 每几分钟重启一次 agent，长稳测试会被打断。
+                printf("  [会话] 接入失败：%s（继续等下一位）\n",
+                       host.error.localizedDescription.UTF8String ?: "未知接入错误");
+                [host prepareForNextSession];
+                if (++failedAttempts >= 5) {
+                    printf("✗ 连续 %lu 次接入失败，放弃常驻\n", (unsigned long)failedAttempts);
+                    break;
+                }
+                continue;
+            }
             if (host.error && maxSessions != 1) {
-                // 常驻模式：单次接入失败（握手/会话错误）不终止进程，也不算会话数。
+                // 有限等待 + 常驻模式：单次失败不终止进程，也不算会话数。
                 printf("  [会话] 接入失败：%s（继续等下一位）\n",
                        host.error.localizedDescription.UTF8String ?: "unknown");
                 [host prepareForNextSession];
