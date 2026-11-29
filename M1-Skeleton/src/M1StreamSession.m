@@ -114,6 +114,13 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
 // 就会一直「假在线」（2026-11-25 FR-07 实测：心跳消失 20s 无任何报错）。
 - (void)startLivenessWatchdog {
     if (self.livenessTimer) return;
+    // 诊断开关：长稳 soak 中控制交付队列会被显示事务独占，看门狗会误杀仍健康的
+    // 会话（§5.50 D）。设为 1 时完全停用，会话成败改由每轮日志/JSON 判定。
+    if (getenv("M1_DISABLE_LIVENESS_WATCHDOG")) {
+        printf("  [%s] 控制面静默看门狗已禁用（M1_DISABLE_LIVENESS_WATCHDOG）\n",
+               self.isHost ? "host" : "client");
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                  self.controlDeliveryQueue);
