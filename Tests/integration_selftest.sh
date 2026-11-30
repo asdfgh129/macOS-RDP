@@ -46,6 +46,7 @@ done
   -framework CoreGraphics -framework CoreVideo -framework CoreMedia -framework VideoToolbox \
   -framework ScreenCaptureKit -framework QuartzCore -framework CoreImage -framework ImageIO \
   -framework ApplicationServices -framework IOKit -framework IOSurface \
+  -framework AudioToolbox -framework AudioUnit -framework CoreAudio \
   -o /tmp/veilrd-stream-session-selftest >/tmp/veilrd-stream-session-build.log 2>&1 || {
   tail -30 /tmp/veilrd-stream-session-build.log >&2
   exit 1

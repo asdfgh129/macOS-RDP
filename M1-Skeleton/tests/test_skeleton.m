@@ -1245,7 +1245,7 @@ static void TestFeatureNegotiation(void) {
         isEqualToArray:@[@"audio"]], "feat-unknown-dropped");
     OK(M1FeaturesIntersect(@[@"cursor"], @[@"audio"]).count == 0, "feat-disjoint");
     OK(M1FeaturesIntersect(nil, @[@"audio"]).count == 0, "feat-nil-request");
-    OK(M1FeaturesIntersect(@[@"audio"], @"audio").count == 0, "feat-nonarray-support");
+    OK(M1FeaturesIntersect(@[@"audio"], (id)@"audio").count == 0, "feat-nonarray-support");
     OK([M1FeaturesIntersect(@[@1, @"audio"], @[@"audio"])
         isEqualToArray:@[@"audio"]], "feat-nonstring-dropped");
 
@@ -1694,6 +1694,69 @@ static void TestCursorShape(void) {
        "shape-cache-fifo-order");
 }
 
+#pragma mark - 音频包（M4.2，PROTOCOL §4.2）
+
+static void TestAudioCodec(void) {
+    printf("=== audio packet ===\n");
+    NSError *err = nil;
+    uint8_t payloadBytes[160];
+    for (NSUInteger i = 0; i < sizeof(payloadBytes); i++) payloadBytes[i] = (uint8_t)i;
+    NSData *payload = [NSData dataWithBytes:payloadBytes length:sizeof(payloadBytes)];
+
+    P1AudioPacket pkt = { .codec = P1AudioCodecAACELD,
+                          .flags = P1AudioFlagDiscontinuity,
+                          .seq = 0x01020304,
+                          .tsUs = 0x0102030405060708ULL };
+    NSData *d = P1PackAudioPacket(pkt, payload, &err);
+    OK(d.length == P1AudioHeaderSize + payload.length && err == nil, "audio-pack-length");
+    const uint8_t *b = d.bytes;
+    OK(b[0] == 'A' && b[1] == 1 && b[2] == P1AudioCodecAACELD && b[3] == 1,
+       "audio-pack-header");
+    OK(b[4] == 0x01 && b[7] == 0x04, "audio-pack-seq-be");
+    OK(b[8] == 0x01 && b[15] == 0x08, "audio-pack-ts-be");
+
+    P1AudioPacket out = {0};
+    NSData *outPayload = nil;
+    err = nil;
+    OK(P1UnpackAudioPacket(d, &out, &outPayload, &err) && err == nil, "audio-unpack-ok");
+    OK(out.codec == pkt.codec && out.flags == pkt.flags && out.seq == pkt.seq &&
+       out.tsUs == pkt.tsUs, "audio-roundtrip-fields");
+    OK([outPayload isEqualToData:payload], "audio-roundtrip-payload");
+
+    // 空载荷（PLC 静音包）合法。
+    OK(P1PackAudioPacket(pkt, [NSData data], NULL).length == P1AudioHeaderSize,
+       "audio-empty-payload");
+
+    // 拒绝：过短 / magic / version / codec / 总长超 1180。
+    OK(!P1UnpackAudioPacket([NSData dataWithBytes:b length:15], &out, NULL, NULL),
+       "audio-reject-short");
+    uint8_t bad[16] = {0};
+    memcpy(bad, b, 16);
+    bad[0] = 0x43;
+    OK(!P1UnpackAudioPacket([NSData dataWithBytes:bad length:16], &out, NULL, NULL),
+       "audio-reject-magic");
+    memcpy(bad, b, 16);
+    bad[1] = 9;
+    OK(!P1UnpackAudioPacket([NSData dataWithBytes:bad length:16], &out, NULL, NULL),
+       "audio-reject-version");
+    memcpy(bad, b, 16);
+    bad[2] = 7;
+    OK(!P1UnpackAudioPacket([NSData dataWithBytes:bad length:16], &out, NULL, NULL),
+       "audio-reject-codec");
+    NSData *huge = [NSMutableData dataWithLength:P1AudioMaxDatagramBytes + 1];
+    OK(!P1UnpackAudioPacket(huge, &out, NULL, NULL), "audio-reject-oversize");
+    NSData *tooBigPayload = [NSMutableData dataWithLength:
+                             P1AudioMaxDatagramBytes - P1AudioHeaderSize + 1];
+    err = nil;
+    OK(P1PackAudioPacket(pkt, tooBigPayload, &err) == nil &&
+       err.code == P1ProtocolErrorPayloadTooLarge, "audio-pack-payload-too-large");
+    err = nil;
+    P1AudioPacket badCodec = pkt;
+    badCodec.codec = 9;
+    OK(P1PackAudioPacket(badCodec, payload, &err) == nil &&
+       err.code == P1ProtocolErrorBadHeader, "audio-pack-bad-codec");
+}
+
 #pragma mark - 窗口布局
 
 @interface FakeWindowLayoutProvider : NSObject <M1WindowLayoutProvider>
@@ -1848,6 +1911,7 @@ int main(void) {
         TestFrameRepair();
         TestCursorCodec();
         TestCursorShape();
+        TestAudioCodec();
         TestControlChannel();
         TestControlSessionOverPipe();
         TestControlSessionPairingCode();

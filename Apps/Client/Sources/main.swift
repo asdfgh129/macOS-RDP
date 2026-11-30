@@ -566,6 +566,30 @@ func runConnect() -> Int32 {
         print("⚠ host 只提供 \(remote.count) 块屏，其余 \(slots.count - remote.count) 个窗口不接收画面")
     }
 
+    // M4.2：音频下行。协商启用后拨 C1（rdp1-audio），收 'A' → 抖动缓冲 → AAC-ELD 解码 → 本机播放。
+    // --audio-delay-ms 用于 A/V 校准（正数 = 音频更晚，范围 ±200ms）。
+    let audioDelayMs = Double(arg("--audio-delay-ms") ?? "0") ?? 0
+    var audioChannel: M1AudioClientChannel?
+    func startAudioIfEnabled() {
+        guard (client.session?.enabledFeatures ?? []).contains(M1FeatureAudio) else {
+            print("音频：本会话未协商 audio，跳过")
+            return
+        }
+        audioChannel?.stop()
+        let ch = M1AudioClientChannel(node: client)
+        ch.audioDelayMs = audioDelayMs
+        ch.onStateChange = { state, detail in
+            print("音频：\(state)\(detail.map { "（\($0)）" } ?? "")")
+        }
+        audioChannel = ch
+        do {
+            try ch.start()
+        } catch {
+            print("✗ 音频启动失败：\(error.localizedDescription)（视频继续）")
+        }
+    }
+    startAudioIfEnabled()
+
     // FR-08：断线自动重连（--reconnect）。检测到会话结束后按 0.5→1→2→4→5s 退避
     // 重连，窗口内恢复就按新屏表重绑窗口继续收流；host 桌面状态保持不变。
     var reconnects = 0
@@ -611,6 +635,7 @@ func runConnect() -> Int32 {
                         reconnects += 1
                         router.reset()
                         bindSlots(client.session?.remoteDisplays ?? [], allowShrink: true)
+                        startAudioIfEnabled()
                         print("✓ 重连成功（第 \(reconnects) 次），恢复推流")
                     }
                 }
@@ -618,7 +643,13 @@ func runConnect() -> Int32 {
         }
         retry()
     }
-    client.onSessionClosed = { DispatchQueue.main.async { scheduleReconnect() } }
+    client.onSessionClosed = {
+        DispatchQueue.main.async {
+            audioChannel?.stop()
+            audioChannel = nil
+            scheduleReconnect()
+        }
+    }
 
     // FR-07：换屏结果回到主线程重绑窗口；失败保持原窗口（Host 会保持旧屏）。
     var updateResults: [[String: Any]] = []
@@ -767,6 +798,26 @@ func runConnect() -> Int32 {
     let ctl = client.controlDiagnostics()
     let ctlStr = ctl.keys.sorted().map { "\($0)=\(ctl[$0]!)" }.joined(separator: " ")
     print("client: 控制面 \(ctlStr)")
+    var audioSummary: [String: Any] = [:]
+    if let audio = audioChannel {
+        audioSummary = [
+            "audioDatagrams": audio.datagramsReceived,
+            "audioDecoded": audio.packetsDecoded,
+            "audioLost": audio.packetsLost,
+            "audioLateDrops": audio.lateDrops,
+            "audioUnderruns": audio.underruns,
+            "audioPlayoutFrames": audio.playoutFrames,
+            "audioTargetMs": audio.targetBufferMs,
+            "audioRetries": audio.retryAttempts,
+            "audioDelayMs": audio.audioDelayMs,
+        ]
+        print("client: 音频 收包=\(audio.datagramsReceived) 解码=\(audio.packetsDecoded) "
+              + "丢=\(audio.packetsLost) 迟到丢=\(audio.lateDrops) 欠载=\(audio.underruns) "
+              + "播放帧=\(audio.playoutFrames) 缓冲=\(String(format: "%.1f", audio.targetBufferMs))ms "
+              + "重拨=\(audio.retryAttempts)")
+        audio.stop()
+        audioChannel = nil
+    }
     if !updateResults.isEmpty {
         let okCount = updateResults.filter { ($0["ok"] as? Bool) == true }.count
         print("client: 换屏请求 \(updateResults.count) 次，成功 \(okCount) 次")
@@ -797,6 +848,7 @@ func runConnect() -> Int32 {
         "sessionUpdates": updateResults,
         "displays": perDisplay,
         "control": client.controlDiagnostics(),
+        "audio": audioSummary,
     ], options: .prettyPrinted) {
         try? data.write(to: URL(fileURLWithPath: outPath))
     }

@@ -4,10 +4,13 @@
 
 格式约定：以日期为版本号构成版本节（`[YYYY-MM-DD]` + 里程碑简述），节内按 **Added / Changed / Fixed / Documentation** 分类，每条附短 commit hash；分类参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，Documentation 用于纯文档提交，本文件自身的维护提交不重复列入。真机结论按 OS 分离记录在 `docs/RESULTS-BY-OS.md`，决策编号见 `docs/DECISIONS.md`。
 
-## [2026-11-30] — M4.1b 光标形状通道；控制面静默判定抽纯函数补单测；A-02 跨机仪器缺陷修复
+## [2026-11-30] — M4.1b 光标形状通道；M4.2 音频通道（C1/AAC-ELD/抖动缓冲）；控制面静默判定抽纯函数补单测；A-02 跨机仪器缺陷修复
 
 ### Added
 
+- feat: M4.2 音频下行（FR-11）：SCK `capturesAudio`（48 kHz/2ch，排除本进程音频）经 `onAudioSample` 进 `M1AudioHostChannel`；AudioToolbox AAC-ELD 编码（CBR 480 样本/包，自动降 AAC-LC），'A' 包 100 pkt/s 走 C1 `rdp1-audio`；仅协商出 audio 且首屏管线开启采集，未协商时 HostAgent 拒绝子连接
+- feat: 客户端 `M1AudioClientChannel`：拨 C1（1s/2s/4s 退避 ×3）、抖动缓冲 20–80 ms 自适应（EWMA 1/16，硬上限 120 ms，迟到 50 ms 丢）、按 `codec` 变化重建解码器、`discontinuity` 清缓冲、10 ms tick 排期解码 + AudioUnit 播放（200 ms FIFO，欠载补零即本期 PLC）；`--audio-delay-ms`（±200）与诊断汇总；两端 `feature-status{opening|active|failed}`
+- test: `audio_codec_selftest` 15 项（编解码往返/10 ms 节奏/包长/能量 + 未知 codec/超长/截断拒绝）；抖动缓冲单测 23 项；`stream_session_selftest` 新增 C1 闭环（Host 编码合成正弦 → Client 收/缓冲/解码 10/10、丢包 0）
 - feat: M4.1b 光标形状通道（FR-10/Q-05）：`ProtocolCodec` 新增 `P1CursorShapeValidate`（builtin 五形状 / PNG 二选一，PNG 只查签名+IHDR、≤128×128、≤64 KiB、热点界内）与 `P1CursorShapeCache`（shapeID 去重、≤32 项 FIFO）；`M1ControlSession` 新增 Host `sendCursorShape:error:`（STREAMING + cursor 启用）与 Client `handleCursorShape:`（畸形/越权丢弃计数不掀会话），delegate `didReceiveCursorShape:`
 - feat: Host 主队列 4Hz 采样 `NSCursor.currentSystemCursor` 分类 arrow/ibeam/hand/resize-h/resize-v，变化才发 `cursor-shape`；非 NSApplication 进程先 `NSApplicationLoad()`（否则标准光标对象为 nil）；自定义光标回退箭头；A-10 SPI 符号探针写入诊断（本机不可见，停在内置表）
 - feat: `M1FrameView` 叠加层支持五内置形状与 PNG 位图，按热点定位（未知回退箭头）；客户端 App 将形状全局应用到所有窗口，晚绑定窗口补发最近形状；诊断 `cursorShapesSent/Received/Rejected`、`cursorShapeCached/Evicted`、`cursorSPI`
@@ -15,6 +18,7 @@
 
 ### Fixed
 
+- fix: 入站子连接 TLS ready 时先置 Ready 再回调 `onAuxConnection`，此前回调内立即 `sendDatagram` 被「连接未就绪」拒发（C1 音频首包 20/20 全失败）
 - fix: 编码器采集时刻改由 `sourceFrameRefCon` 透传，不再依赖会被 VT 量化的 PTS 字典键（约 1/3 帧 `capturedAtUs` 丢失成 0，客户端回退本机钟后 A-02 测成了客户端解码→上屏）
 - fix: 客户端 `onPixelBuffer` 前按 time-sync 钟差把 host epoch 换算成本机钟——此前直方图不结算钟差，跨机正确样本一律被当负值丢弃，p50 只剩兜底样本
 - test: `Scripts/tests/a02/` 在 15 补建 `a02_clock`/`a02_shot`，跑通 `inband-local`/`inband-client`
@@ -22,6 +26,7 @@
 
 ### Documentation
 
+- docs: PROTOCOL §4.2 / M4-DESIGN §5.3–5.4、§11 / DESIGN 里程碑 / SECURITY-CHECKLIST G1、G4 记录 M4.2 音频通道落地（编码降级、重拨与降级口径、多 ALPN 连接表、回环证据；A/V p50/p95 打点与真机延迟待 M4.4）
 - docs: RESULTS §5.52 补 720p 跨 WAN 四轮（46.5/58.5ms 贴线、0 丢帧）与客户端索引负载污染对照；sntp 交叉校准证实会话内 time-sync offset 误差 ~10ms 级；a02 README 增跑数前置条件
 - docs: A-02/NFR-02 关闭口径定稿（D-24）：低延迟链路 inband p50 判据（720p 39.5ms 达标；1080p 贴线记为已知边界），跨 WAN 只作数量级、不判失败；14×13 1080p 复测转非阻塞
 - docs: Q-01 定稿为 NAT 直连（D-25）：不做打洞/中继/overlay，公网暴露面靠指纹钉死兜住，组网方案列为后续

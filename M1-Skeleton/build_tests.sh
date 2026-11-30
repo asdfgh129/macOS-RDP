@@ -52,6 +52,27 @@ done
   -o ./liveness_policy_test
 ./liveness_policy_test
 
+# 音频抖动缓冲（M4.2）纯逻辑测试：注入时间，不建链、不开音频设备。
+"$CLANG" -fobjc-arc -fmodules -O1 -g -mmacosx-version-min=13.0 \
+  -isysroot "$SDKROOT" -I ../Packages/RDPKit/Sources/Audio \
+  -Wall -Wno-unused-parameter \
+  ../Packages/RDPKit/Sources/Audio/M1AudioJitterBuffer.m \
+  tests/audio_jitter_test.m -framework Foundation \
+  -o ./audio_jitter_test
+./audio_jitter_test
+
+# 音频编解码（M4.2）：合成正弦 → AAC-ELD 编码 → 'A' 打包/解包 → 解码。
+# 不建链、不开音频设备（解码不需要），仅依赖 AudioToolbox。
+"$CLANG" -fobjc-arc -fmodules -O1 -g -mmacosx-version-min=13.0 \
+  -isysroot "$SDKROOT" -I ../Packages/RDPKit/Sources/Audio -I "$P1SRC" \
+  -Wall -Wno-unused-parameter \
+  ../Packages/RDPKit/Sources/Audio/M1AudioEncoder.m \
+  ../Packages/RDPKit/Sources/Audio/M1AudioDecoder.m \
+  "$P1SRC/ProtocolCodec.m" ../Tests/audio_codec_selftest.m \
+  -framework Foundation -framework AudioToolbox \
+  -o ./audio_codec_selftest
+./audio_codec_selftest
+
 # B4：Keychain 配对持久化（临时 service，测后删除；首次运行可能弹一次钥匙串授权）。
 "$CLANG" -fobjc-arc -fmodules -O1 -g -mmacosx-version-min=13.0 \
   -isysroot "$SDKROOT" -I ../Packages/RDPKit/Sources/Control \

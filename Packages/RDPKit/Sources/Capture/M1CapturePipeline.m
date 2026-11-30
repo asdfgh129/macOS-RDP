@@ -107,6 +107,27 @@ static CGFloat M1FrameScaleOf(CMSampleBufferRef sb) {
     return [sf isKindOfClass:[NSNumber class]] ? sf.doubleValue : 0;
 }
 
+// SCK 音频输出（M4.2）：与屏幕输出分开的对象，只负责把 sample buffer 交给下游。
+// 音频不进帧统计（framesRejected 是「屏幕帧被拒」的计数，混进来会误导）。
+@interface M1AudioCaptureOutput : NSObject <SCStreamOutput> {
+@public
+    void (^_onAudio)(CMSampleBufferRef);
+    atomic_uint_fast64_t _audiosDelivered;
+    BOOL _running;
+}
+@end
+
+@implementation M1AudioCaptureOutput
+- (void)stream:(SCStream *)stream
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+        ofType:(SCStreamOutputType)type {
+    if (type != SCStreamOutputTypeAudio) return;
+    if (!_running) return;
+    atomic_fetch_add(&_audiosDelivered, 1);
+    if (_onAudio) _onAudio(sampleBuffer);
+}
+@end
+
 #pragma mark - 输出代理
 
 // SCStreamOutput + Delegate 需要一个独立对象：SCStream 对 delegate 是弱引用，
@@ -468,6 +489,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     void (^_onError)(NSError *);
     SCStream *_stream;
     M1CaptureOutput *_output;
+    M1AudioCaptureOutput *_audioOutput;
     M1CGDisplaySource *_cgSource;
     M1CGImageSource *_cgImageSource;
     dispatch_queue_t _queue;
@@ -674,6 +696,13 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     cfg.queueDepth = (size_t)MAX(1, _config.queueDepth);
     cfg.showsCursor = _config.showsCursor;
     cfg.capturesAudio = _config.capturesAudio;
+    if (_config.capturesAudio) {
+        // M4.2：固定 48 kHz 立体声，与协议 §4.2 及 AAC-ELD 帧长（480）对齐。
+        cfg.sampleRate = 48000;
+        cfg.channelCount = 2;
+        // 不采本进程输出：远端音频在本机播放时否则会被再次采集形成回环。
+        cfg.excludesCurrentProcessAudio = YES;
+    }
     cfg.scalesToFit = YES;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
     if (@available(macOS 14.0, *)) {
@@ -715,6 +744,26 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         return NO;
     }
 
+    // M4.2：音频输出按需挂到同一条 SCK 流（复用同一次屏幕录制授权，不额外开流）。
+    M1AudioCaptureOutput *audioOutput = nil;
+    if (_config.capturesAudio && _onAudioSample) {
+        audioOutput = [[M1AudioCaptureOutput alloc] init];
+        audioOutput->_onAudio = [_onAudioSample copy];
+        atomic_init(&audioOutput->_audiosDelivered, 0);
+        audioOutput->_running = YES;
+        NSError *audioErr = nil;
+        if (![stream addStreamOutput:audioOutput
+                                type:SCStreamOutputTypeAudio
+                  sampleHandlerQueue:_queue
+                               error:&audioErr]) {
+            // 音频失败不拖垮视频：降级为「仅视频」并让上层上报 feature-status{failed}。
+            printf("[capture] 音频输出挂载失败（仅视频）: %s\n",
+                   audioErr.localizedDescription.UTF8String ?: "unknown");
+            fflush(stdout);
+            audioOutput = nil;
+        }
+    }
+
     // 同步等待 startCapture 完成，避免「start 返回了但还没真正开始」的竞态。
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block NSError *startErr = nil;
@@ -732,6 +781,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     _stream = stream;
     _output = output;
+    _audioOutput = audioOutput;
     _pixelWidth = (int32_t)outW;
     _pixelHeight = (int32_t)outH;
     _running = YES;
@@ -831,6 +881,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         }];
         dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
         [_stream removeStreamOutput:_output type:SCStreamOutputTypeScreen error:NULL];
+        if (_audioOutput) {
+            [_stream removeStreamOutput:_audioOutput type:SCStreamOutputTypeAudio error:NULL];
+            _audioOutput->_running = NO;
+            _audioOutput = nil;
+        }
         _stream = nil;
     }
     if (_cgSource) {
@@ -913,6 +968,10 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         }];
         dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
         [_stream removeStreamOutput:_output type:SCStreamOutputTypeScreen error:NULL];
+        if (_audioOutput) {
+            [_stream removeStreamOutput:_audioOutput type:SCStreamOutputTypeAudio error:NULL];
+            _audioOutput->_running = NO;
+        }
     }
     if (_cgSource) {
         [_cgSource stop];
@@ -920,6 +979,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
     _stream = nil;
     _output = nil;
+    _audioOutput = nil;
     _queue = nil;
 }
 

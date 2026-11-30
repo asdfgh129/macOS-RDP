@@ -26,6 +26,7 @@
 #import "M1RDPDriver.h"
 #import "M1QuicTransport.h"
 #import "M1StreamSession.h"
+#import "M1AudioChannel.h"
 #import "P0VDisplayControl.h"
 
 #pragma mark - 测试替身（不碰 WindowServer）
@@ -151,8 +152,8 @@ static void AgentServeUsage(void) {
         "  --allow-fingerprint 钉死允许接入的客户端证书指纹（NFR-07；成功后写入钥匙串，\n"
         "                     之后启动自动复用；不给且钥匙串为空则任何客户端可接入）。\n"
         "  --forget-pairing 清除钥匙串里保存的客户端指纹并退出。\n"
-        "  --features 声明本机支持的 M4 特性；cursor 已在 M4.1 启用数据面（光标位置上报），\n"
-        "             audio/clipboard 目前只完成协商。\n"
+        "  --features 声明本机支持的 M4 特性；cursor/audio 数据面已启用（光标上报、音频下行），\n"
+        "             clipboard 目前只完成协商。\n"
         "  --max-sessions 默认 1（一个客户端一个 agent）；N>1 时每个会话结束即清理并等下一个，0=不限。\n");
 }
 
@@ -265,10 +266,12 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
     host.localFingerprint = localFp;
     host.expectedFingerprint = pinnedFp;
     host.fps = fps;
+    // M4.2：同一端口同时接受 C0（控制/视频/光标）与 C1（音频）子连接。
+    host.hostALPNs = @[ @"rdp1", @"rdp1-audio" ];
     NSArray<NSString *> *features = AgentParseFeatures(featuresText);
     host.features = features;
     if (features.count > 0) {
-        printf("  [特性] 本机声明支持: %s（M4.0 仅协商，数据面未启用）\n",
+        printf("  [特性] 本机声明支持: %s（cursor/audio 数据面已启用，clipboard 仅协商）\n",
                [features componentsJoinedByString:@","].UTF8String);
     }
 
@@ -514,6 +517,51 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
         if (sig == SIGTERM) termSrc = src; else intSrc = src;
     }
 
+    // M4.2：音频子通道（C1）。协商启用 audio 时首条管线开 capturesAudio，
+    // 样本转给 C1 通道编码成 'A' datagram；子连接断开只停音频，不动视频。
+    __block M1AudioHostChannel *audioChannel = nil;
+    __block uint64_t audioPacketsTotal = 0, audioSendFailuresTotal = 0, audioBytesTotal = 0;
+    void (^stopAudioChannel)(void) = ^{
+        if (!audioChannel) return;
+        audioPacketsTotal += audioChannel.packetsSent;
+        audioSendFailuresTotal += audioChannel.sendFailures;
+        audioBytesTotal += audioChannel.encodedBytes;
+        [audioChannel stop];
+        audioChannel = nil;
+    };
+    __weak M1StreamNode *weakHost = host;
+    host.onAuxConnection = ^(NSString *alpn, M1QuicTransport *connection) {
+        if (![alpn isEqualToString:@"rdp1-audio"]) return;
+        NSArray<NSString *> *enabled = weakHost.session.enabledFeatures ?: @[];
+        if (![enabled containsObject:M1FeatureAudio]) {
+            printf("  [音频] 本会话未协商 audio，拒绝子连接\n");
+            [connection cancel];
+            return;
+        }
+        stopAudioChannel();
+        M1AudioHostChannel *ch = [[M1AudioHostChannel alloc] initWithTransport:connection];
+        ch.onFeatureStatus = ^(NSString *state, NSString *detail) {
+            BOOL ok = [weakHost.session sendFeatureStatus:M1FeatureAudio state:state detail:detail];
+            printf("  [音频] feature-status %s%s%s（send=%d）\n", state.UTF8String,
+                   detail.length ? " " : "", detail.UTF8String ?: "", ok);
+        };
+        NSError *audioErr = nil;
+        if (![ch startWithError:&audioErr]) {
+            printf("  [音频] 编码器启动失败: %s\n",
+                   audioErr.localizedDescription.UTF8String ?: "unknown");
+            [connection cancel];
+            return;
+        }
+        audioChannel = ch;
+        printf("  [音频] 子连接就绪 codec=%s %u 帧/包，开始编码下行\n",
+               ch.codec == P1AudioCodecAACELD ? "AAC-ELD" : "AAC-LC", ch.framesPerPacket);
+    };
+    host.onAuxConnectionClosed = ^(NSString *alpn) {
+        if (![alpn isEqualToString:@"rdp1-audio"]) return;
+        printf("  [音频] 子连接断开\n");
+        stopAudioChannel();
+    };
+
     // 启动一组管线；任一失败就停掉本批并返回 NO（调用方负责回滚显示）。
     BOOL (^startPipelines)(NSArray<NSDictionary *> *) = ^BOOL(NSArray<NSDictionary *> *displays) {
         NSMutableArray *fresh = [NSMutableArray array];
@@ -527,12 +575,22 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
             cfg.targetFps = fps;
             cfg.outputWidth = outW;
             cfg.outputHeight = outH;
+            // 音频只挂在首条管线（同一 SCK 流里多开会重复采同一份系统音频）。
+            BOOL audioWanted = fresh.count == 0 &&
+                [(host.session.enabledFeatures ?: @[]) containsObject:M1FeatureAudio];
+            if (audioWanted) cfg.capturesAudio = YES;
             M1FramePipeline *pipe = [[M1FramePipeline alloc] initWithDisplayID:(CGDirectDisplayID)did
                                                                         config:cfg sink:host
                                                                        onError:^(NSError *e) {
                 errCount += 1;
                 if (errCount <= 3) fprintf(stderr, "  [管线错误] %s\n", e.localizedDescription.UTF8String);
             }];
+            if (audioWanted) {
+                pipe.onAudioSample = ^(CMSampleBufferRef sb) {
+                    M1AudioHostChannel *ch = audioChannel;
+                    if (ch) [ch handleAudioSampleBuffer:sb];
+                };
+            }
             NSError *startErr = nil;
             if (![pipe start:&startErr]) {
                 printf("✗ 管线启动失败 displayID=%u: %s\n",
@@ -712,6 +770,7 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
         // 不能拆它的管线。
         if (host.session) return;
         [host flushSimulatedHeld];
+        stopAudioChannel();
         retirePipelines();
         @synchronized (lastKeyframeByDisplay) { [lastKeyframeByDisplay removeAllObjects]; }
         [host prepareForNextSession];
@@ -818,6 +877,7 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
     // 关停本身可能再触发一次 onSessionClosed（收尾入队），所以先 shutdown
     // 再用队列屏障把收尾/还屏全部排干，最后才还屏退出。
     [host shutdown];
+    stopAudioChannel();
     dispatch_sync(displayTxQueue, ^{
         retirePipelines();
         endExclusive();
@@ -849,6 +909,8 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
            (unsigned long)recorder.postCount, host.maxControlGapMs, host.maxGapAtOffsetMs);
     printf("serve: 光标位置包 sent=%llu fail=%llu\n",
            host.cursorPacketsSent, host.cursorSendFailures);
+    printf("serve: 音频包 sent=%llu fail=%llu bytes=%llu\n",
+           audioPacketsTotal, audioSendFailuresTotal, audioBytesTotal);
     NSDictionary *ctlDiag = [host controlDiagnostics];
     printf("serve: 光标形状 sent=%ld（SPI=%s）\n",
            (long)[ctlDiag[@"cursorShapesSent"] integerValue],
@@ -869,6 +931,9 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
             @"cursorSendFailures": @(host.cursorSendFailures),
             @"cursorShapesSent": ctlDiag[@"cursorShapesSent"] ?: @0,
             @"cursorSPI": ctlDiag[@"cursorSPI"] ?: @0,
+            @"audioPackets": @(audioPacketsTotal),
+            @"audioSendFailures": @(audioSendFailuresTotal),
+            @"audioBytes": @(audioBytesTotal),
             @"maxControlGapMs": @(host.maxControlGapMs),
             @"maxGapAtOffsetMs": @(host.maxGapAtOffsetMs),
             @"c09": c09,

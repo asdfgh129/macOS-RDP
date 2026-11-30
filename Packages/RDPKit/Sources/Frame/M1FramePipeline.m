@@ -29,6 +29,7 @@ static const NSUInteger kM1FragFailureAlertThreshold = 3;
         _maxBitrate = 0;
         _keyframeIntervalSec = 2.0;
         _showsCursor = NO;
+        _capturesAudio = NO;
         // auto 在高分辨率物理屏降采样时把缩放压给 host，采集会跌到 ~5fps；
         // best 让 SCK 直接出目标尺寸（§5.24）。macOS 13 编译期/运行期均忽略。
         _captureResolution = 1;
@@ -128,6 +129,7 @@ static const NSUInteger kM1FragFailureAlertThreshold = 3;
     M1CaptureConfig *cc = [[M1CaptureConfig alloc] init];
     cc.targetFps = _config.targetFps;
     cc.showsCursor = _config.showsCursor;
+    cc.capturesAudio = _config.capturesAudio;
     cc.outputWidth = _config.outputWidth;
     cc.outputHeight = _config.outputHeight;
     cc.captureResolution = _config.captureResolution;
@@ -142,6 +144,9 @@ static const NSUInteger kM1FragFailureAlertThreshold = 3;
         if (!strongSelf) return;
         if (strongSelf->_onError) strongSelf->_onError(e);
     }];
+    if (_config.capturesAudio && _onAudioSample) {
+        capture.onAudioSample = _onAudioSample;
+    }
 
     NSError *capErr = nil;
     if (![capture start:&capErr]) {

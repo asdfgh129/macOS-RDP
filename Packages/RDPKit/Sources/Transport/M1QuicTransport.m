@@ -335,6 +335,12 @@ static double M1QuicMonotonicMs(void) {
 @property (nonatomic, readwrite) uint16_t listenPort;
 @property (nonatomic, readwrite) NSUInteger maxDatagramPayload;
 @property (nonatomic, readwrite, nullable) M1QuicTransport *acceptedConnection;
+@property (nonatomic, readwrite, copy, nullable) NSString *negotiatedALPN;
+// 监听/拨号注册的 ALPN 列表；单 ALPN 时只有一项，主 ALPN = 第一个。
+@property (nonatomic, copy) NSArray<NSString *> *alpns;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, M1QuicTransport *> *acceptedByALPN;
+// 全部入站子连接（含握手未完成的），用于上限保护与 cancel 兜底。
+@property (nonatomic, strong) NSMutableArray<M1QuicTransport *> *acceptedChildren;
 // 入站连接的对端描述；parentListener 在头文件里已是可写属性，不在此重复声明。
 @property (nonatomic, readwrite, copy, nullable) NSString *peerDescription;
 @property (nonatomic, readwrite, nullable) NSString *peerCertificateSHA256;
@@ -351,8 +357,7 @@ static double M1QuicMonotonicMs(void) {
 @property (nonatomic, readwrite) NSUInteger connectAttempts;
 
 @property (nonatomic, copy) NSString *alpn;
-@property (nonatomic, copy, nullable) NSString *identityPath;
-@property (nonatomic, copy, nullable) NSString *identityPass;
+@property (nonatomic, copy, nullable) NSString *identityPath;@property (nonatomic, copy, nullable) NSString *identityPass;
 @property (nonatomic, assign) BOOL verifyPeer;
 @property (nonatomic, copy, nullable) NSString *host;
 @property (nonatomic, assign) uint16_t port;
@@ -369,6 +374,9 @@ static double M1QuicMonotonicMs(void) {
 @property (nonatomic, assign) NSUInteger sendPendingLimit;
 @property (nonatomic, assign) double sendPacePps;      // 0 = 仅靠窗口自时钟
 @property (nonatomic, assign) double sendNextSlotMs;
+
+- (nullable NSString *)resolveNegotiatedALPN;
+- (void)registerAcceptedChild:(M1QuicTransport *)child alpn:(nullable NSString *)alpn;
 @end
 
 @implementation M1QuicTransport
@@ -385,6 +393,7 @@ static double M1QuicMonotonicMs(void) {
         _host = [host copy];
         _port = port;
         _alpn = [alpn copy] ?: @"rdp1";
+        _alpns = @[ _alpn ];
         _identityPath = [identityPath copy];
         _identityPass = [identityPass copy];
         _verifyPeer = verifyPeer;
@@ -399,9 +408,22 @@ static double M1QuicMonotonicMs(void) {
                         identityPath:(NSString *)identityPath
                         identityPass:(NSString *)identityPass
                           verifyPeer:(BOOL)verifyPeer {
+    return [self initAsListenerOnPort:port
+                                alpns:@[ alpn ?: @"rdp1" ]
+                        identityPath:identityPath
+                        identityPass:identityPass
+                          verifyPeer:verifyPeer];
+}
+
+- (instancetype)initAsListenerOnPort:(uint16_t)port
+                               alpns:(NSArray<NSString *> *)alpns
+                        identityPath:(NSString *)identityPath
+                        identityPass:(NSString *)identityPass
+                          verifyPeer:(BOOL)verifyPeer {
     if ((self = [super init])) {
         _port = port;
-        _alpn = [alpn copy] ?: @"rdp1";
+        _alpns = alpns.count > 0 ? [alpns copy] : @[ @"rdp1" ];
+        _alpn = [_alpns.firstObject copy] ?: @"rdp1";   // 旧口径：主 ALPN
         _identityPath = [identityPath copy];
         _identityPass = [identityPass copy];
         _verifyPeer = verifyPeer;
@@ -417,6 +439,7 @@ static double M1QuicMonotonicMs(void) {
                              verifyPeer:(BOOL)verifyPeer {
     if ((self = [super init])) {
         _alpn = [alpn copy] ?: @"rdp1";
+        _alpns = @[ _alpn ];
         _verifyPeer = verifyPeer;
         [self commonInit];
         _isListener = NO;
@@ -434,6 +457,8 @@ static double M1QuicMonotonicMs(void) {
     _connectTimeoutMs = 3000;
     _maxConnectAttempts = 2;
     _connectAttempts = 0;
+    _acceptedByALPN = [NSMutableDictionary dictionary];
+    _acceptedChildren = [NSMutableArray array];
 
     _sendLock = [NSLock new];
     _sendPending = [NSMutableArray array];
@@ -484,7 +509,9 @@ static double M1QuicMonotonicMs(void) {
     }
 
     sec_protocol_options_t sec = nw_quic_copy_sec_protocol_options(quic);
-    sec_protocol_options_add_tls_application_protocol(sec, self.alpn.UTF8String);
+    for (NSString *alpn in (self.alpns.count > 0 ? self.alpns : @[ self.alpn ])) {
+        sec_protocol_options_add_tls_application_protocol(sec, alpn.UTF8String);
+    }
     if (identity) {
         sec_identity_t sid = sec_identity_create(identity);
         if (sid) sec_protocol_options_set_local_identity(sec, sid);
@@ -594,7 +621,17 @@ static double M1QuicMonotonicMs(void) {
         nw_listener_set_new_connection_handler(l, ^(nw_connection_t conn) {
             M1QuicTransport *strong = weakSelf;
             if (!strong) return;
-            if (strong.acceptedConnection) {   // 单客户端模型：多余的连接直接丢
+            BOOL multi = strong.alpns.count > 1;
+            if (!multi) {
+                // 单 ALPN 兼容语义：已有一条就丢新的（单客户端模型）。
+                if (strong.acceptedConnection) {
+                    nw_connection_cancel(conn);
+                    return;
+                }
+            } else if (strong.acceptedChildren.count >= 8) {
+                // 多 ALPN 上限保护：最多同时跟踪 8 条入站（3 条正常 + 重试余量）。
+                M1QLOG("inbound 连接数超上限，丢弃来自 %s 的新连接",
+                       M1DescribeEndpoint(conn).UTF8String);
                 nw_connection_cancel(conn);
                 return;
             }
@@ -603,14 +640,20 @@ static double M1QuicMonotonicMs(void) {
                                                                                    alpn:strong.alpn
                                                                              verifyPeer:strong.verifyPeer];
             child.delegate = strong.delegate;   // 上层只跟 listener 对象打交道
-            strong.acceptedConnection = child;
             child.parentListener = strong;
             child.peerDescription = M1DescribeEndpoint(conn);
+            @synchronized (strong) {
+                [strong.acceptedChildren addObject:child];
+            }
             M1QLOG("inbound connection from %s", child.peerDescription.UTF8String ?: "?");
             [child beginConnection];
-            if ([strong.delegate respondsToSelector:@selector(quicTransport:didAcceptConnection:)]) {
-                [strong.delegate quicTransport:strong didAcceptConnection:child];
+            if (!multi) {
+                strong.acceptedConnection = child;
+                if ([strong.delegate respondsToSelector:@selector(quicTransport:didAcceptConnection:)]) {
+                    [strong.delegate quicTransport:strong didAcceptConnection:child];
+                }
             }
+            // 多 ALPN：等 TLS 协商出 ALPN 再交给上层（registerAcceptedChild:）。
         });
         nw_listener_start(l);
         return;
@@ -693,12 +736,20 @@ static double M1QuicMonotonicMs(void) {
         switch (st) {
             case nw_connection_state_ready:
                 [strong refreshNegotiatedDatagramSize];
-                M1QLOG("negotiated maxDatagram=%lu", (unsigned long)strong.maxDatagramPayload);
+                strong.negotiatedALPN = [strong resolveNegotiatedALPN];
+                M1QLOG("negotiated maxDatagram=%lu alpn=%s",
+                       (unsigned long)strong.maxDatagramPayload,
+                       strong.negotiatedALPN.UTF8String ?: "(none)");
+                // 先置 Ready 再通知上层：onAuxConnection 回调里可能立即 sendDatagram
+                // （音频通道开包），回调期间看到 Preparing 会被当成未就绪拒发。
                 strong.state = M1QuicStateReady;
                 [strong.readyCond lock];
                 strong.readyFlag = YES;
                 [strong.readyCond broadcast];
                 [strong.readyCond unlock];
+                if (strong.parentListener) {
+                    [strong.parentListener registerAcceptedChild:strong alpn:strong.negotiatedALPN];
+                }
                 if ([strong.delegate respondsToSelector:@selector(quicTransportDidBecomeReady:)]) {
                     [strong.delegate quicTransportDidBecomeReady:strong];
                 }
@@ -736,6 +787,62 @@ static double M1QuicMonotonicMs(void) {
     self.maxDatagramPayload = (NSUInteger)nw_quic_get_stream_usable_datagram_frame_size(md);
 }
 
+// TLS 协商出的 ALPN。macOS 15.5 起 get_ 版本被标弃用（改 copy_），但 13–14 只有 get_；
+// 双端部署面覆盖 13–26，统一用 get_ 并局部抑制弃用告警。
+- (nullable NSString *)resolveNegotiatedALPN {
+    nw_protocol_metadata_t md =
+        nw_connection_copy_protocol_metadata(self.conn, nw_protocol_copy_quic_definition());
+    if (!md) return nil;
+    sec_protocol_metadata_t sec = nw_quic_copy_sec_protocol_metadata(md);
+    if (!sec) return nil;
+    const char *proto = NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    proto = sec_protocol_metadata_get_negotiated_protocol(sec);
+#pragma clang diagnostic pop
+    if (!proto || strlen(proto) == 0) return nil;
+    return @(proto);
+}
+
+#pragma mark 入站连接归类
+
+// 子连接握手 ready 后按 ALPN 交给监听方。同 ALPN 已有连接时替换它：
+// 客户端重试可能与旧连接（如 Initial 重传卡死的握手）并存，留下旧的会让上层永远
+// 把后续数据发到死连接上。
+- (void)registerAcceptedChild:(M1QuicTransport *)child alpn:(NSString *)alpn {
+    if (child.parentListener != self) return;
+    NSString *key = alpn.length > 0 ? alpn : self.alpn;
+    child.negotiatedALPN = key;
+    M1QuicTransport *existing = nil;
+    @synchronized (self) {
+        existing = self.acceptedByALPN[key];
+        self.acceptedByALPN[key] = child;
+        if ([key isEqualToString:self.alpn]) self.acceptedConnection = child;
+    }
+    if (existing && existing != child) {
+        M1QLOG("ALPN %s 新连接替换旧连接", key.UTF8String);
+        [existing cancel];
+    }
+    M1QLOG("accepted alpn=%s peer=%s", key.UTF8String, child.peerDescription.UTF8String ?: "?");
+    if (self.alpns.count > 1) {
+        if ([self.delegate respondsToSelector:@selector(quicTransport:didAcceptConnection:alpn:)]) {
+            [self.delegate quicTransport:self didAcceptConnection:child alpn:key];
+        }
+    }
+}
+
+- (NSArray<M1QuicTransport *> *)acceptedConnections {
+    @synchronized (self) {
+        return self.acceptedByALPN.allValues;
+    }
+}
+
+- (nullable M1QuicTransport *)connectionForALPN:(NSString *)alpn {
+    @synchronized (self) {
+        return self.acceptedByALPN[alpn];
+    }
+}
+
 - (void)transitionFailed:(NSError *)error {
     self.failError = error;
     self.state = M1QuicStateFailed;
@@ -756,14 +863,25 @@ static double M1QuicMonotonicMs(void) {
     if (dead) nw_connection_cancel(dead);
 }
 
-// 入站连接结束后清掉父对象的 acceptedConnection，允许新的客户端重连。
+// 入站连接结束后清掉父对象的登记，允许新的客户端重连/重拨。
 // 单客户端模型原本只认第一条连接：第一次握手失败后，后续所有重试都会被直接 cancel。
 - (void)rearmParentListener {
     M1QuicTransport *parent = self.parentListener;
-    if (parent && parent.acceptedConnection == self) {
-        parent.acceptedConnection = nil;
-        M1QLOG("accepted connection 结束，重新允许接入");
+    if (!parent) return;
+    BOOL cleared = NO;
+    @synchronized (parent) {
+        [parent.acceptedChildren removeObject:self];
+        if (parent.acceptedConnection == self) {
+            parent.acceptedConnection = nil;
+            cleared = YES;
+        }
+        NSString *key = self.negotiatedALPN ?: self.alpn;
+        if (parent.acceptedByALPN[key] == self) {
+            [parent.acceptedByALPN removeObjectForKey:key];
+            cleared = YES;
+        }
     }
+    if (cleared) M1QLOG("accepted connection 结束，重新允许接入");
 }
 
 - (void)cancel {
@@ -773,7 +891,18 @@ static double M1QuicMonotonicMs(void) {
         self.listener = nil;
     }
     [self releaseConnection];
-    [self.acceptedConnection cancel];
+    NSArray<M1QuicTransport *> *children = nil;
+    @synchronized (self) {
+        children = [self.acceptedByALPN.allValues copy];
+        // 未完成握手的子连接也在 tracking 里，一并取消（nw_connection 不能靠 dealloc 关闭）。
+        for (M1QuicTransport *child in self.acceptedChildren) {
+            if (![children containsObject:child]) children = [children arrayByAddingObject:child];
+        }
+        [self.acceptedByALPN removeAllObjects];
+        [self.acceptedChildren removeAllObjects];
+        self.acceptedConnection = nil;
+    }
+    for (M1QuicTransport *child in children) [child cancel];
     [self.sendLock lock];
     [self.sendPending removeAllObjects];
     self.sendInFlight = 0;

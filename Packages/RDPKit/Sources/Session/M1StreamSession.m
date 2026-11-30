@@ -156,6 +156,8 @@ static NSString *M1CurrentCursorBuiltinName(NSNumber **hotspotX, NSNumber **hots
 // 本次 attach 绑定的入站连接。streamConn 在 didAcceptConnection 就被写成新连接，
 // 收尾时必须按「本轮」引用取消，否则会把下一位客户端的连接一起收掉。
 @property (nonatomic, strong, nullable) M1QuicTransport *sessionTransport;
+// M4.2 Host：非主 ALPN 的入站子连接（rdp1-audio），按 ALPN 存。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, M1QuicTransport *> *auxConnections;
 - (void)notifySessionClosedOnce;
 - (void)detachSessionObjects;
 @end
@@ -178,6 +180,7 @@ static NSString *M1CurrentCursorBuiltinName(NSNumber **hotspotX, NSNumber **hots
         _cursorQueue = dispatch_queue_create("m1.stream.cursor", DISPATCH_QUEUE_SERIAL);
         _cursorShapeCache = [P1CursorShapeCache new];
         _cursorSPIAvailable = M1CursorSPIDataAvailable();
+        _auxConnections = [NSMutableDictionary dictionary];
         _simState = 0x9E3779B97F4A7C15ull ^ (uint64_t)getpid();
     }
     return self;
@@ -286,6 +289,13 @@ static NSString *M1CurrentCursorBuiltinName(NSNumber **hotspotX, NSNumber **hots
     session.delegate = nil;
     channel.delegate = nil;
     [conn cancel];
+    // 子连接随会话一起结束：不然下一轮音频会往上一轮的连接上发。
+    NSArray<M1QuicTransport *> *aux = nil;
+    @synchronized (self.auxConnections) {
+        aux = self.auxConnections.allValues;
+        [self.auxConnections removeAllObjects];
+    }
+    for (M1QuicTransport *auxConn in aux) [auxConn cancel];
 }
 
 // 时长到：host 主动结束仍在流的那一轮（客户端还在线）。
@@ -322,11 +332,12 @@ static NSString *M1CurrentCursorBuiltinName(NSNumber **hotspotX, NSNumber **hots
 
 - (BOOL)startAsHostOnPort:(uint16_t)port error:(NSError **)error {
     self.isHost = YES;
+    NSArray<NSString *> *alpns = self.hostALPNs.count > 0 ? self.hostALPNs : @[ self.alpn ];
     M1QuicTransport *t = [[M1QuicTransport alloc] initAsListenerOnPort:port
-                                                                  alpn:self.alpn
-                                                          identityPath:self.identityPath
-                                                          identityPass:self.identityPass
-                                                            verifyPeer:NO];
+                                                                alpns:alpns
+                                                        identityPath:self.identityPath
+                                                        identityPass:self.identityPass
+                                                          verifyPeer:NO];
     t.delegate = self;
     self.listener = t;
     [t start];
@@ -344,6 +355,8 @@ static NSString *M1CurrentCursorBuiltinName(NSNumber **hotspotX, NSNumber **hots
 - (BOOL)startAsClientTo:(NSString *)host port:(uint16_t)port
                 timeout:(uint32_t)timeoutMs error:(NSError **)error {
     self.isHost = NO;
+    self.host = host;
+    self.port = port;
     M1QuicTransport *t = [[M1QuicTransport alloc] initAsClientToHost:host
                                                                 port:port
                                                                 alpn:self.alpn
@@ -372,6 +385,8 @@ static NSString *M1CurrentCursorBuiltinName(NSNumber **hotspotX, NSNumber **hots
 - (BOOL)reconnectAsClientTo:(NSString *)host port:(uint16_t)port
                     timeout:(uint32_t)timeoutMs error:(NSError **)error {
     self.isHost = NO;
+    self.host = host;
+    self.port = port;
     // 上一轮已结束：对象可能已被 notifySessionClosedOnce 摘掉，这里再按引用清一次
     // （幂等），并取消旧连接，避免 listener 侧继续认为旧会话占用。
     [self detachSessionObjects];
@@ -705,6 +720,11 @@ static NSString *M1CurrentCursorBuiltinName(NSNumber **hotspotX, NSNumber **hots
         dispatch_semaphore_signal(self.readySem);
         return;
     }
+    // 子连接（音频等）ready 不参与会话 attach，也不叫醒握手等待者。
+    if (transport.negotiatedALPN.length > 0 &&
+        ![transport.negotiatedALPN isEqualToString:self.alpn]) {
+        return;
+    }
     if (transport != self.streamConn) {
         dispatch_semaphore_signal(self.readySem);
     }
@@ -715,19 +735,63 @@ static NSString *M1CurrentCursorBuiltinName(NSNumber **hotspotX, NSNumber **hots
 }
 
 - (void)quicTransport:(M1QuicTransport *)transport
-   didAcceptConnection:(M1QuicTransport *)connection {
-    // 提前记下当前连接：握手阶段就失败时，didFailWithError 才认得出是本轮。
-    if (transport == self.listener && self.streamConn != connection) {
-        self.streamConn = connection;
+   didAcceptConnection:(M1QuicTransport *)connection
+                  alpn:(NSString *)alpn {
+    if (![alpn isEqualToString:self.alpn]) {
+        @synchronized (self.auxConnections) {
+            self.auxConnections[alpn] = connection;
+        }
+        printf("  [host] 子连接 alpn=%s ready from %s\n", alpn.UTF8String,
+               connection.peerDescription.UTF8String ?: "?");
+        fflush(stdout);
+        if (self.onAuxConnection) self.onAuxConnection(alpn, connection);
+        return;
     }
+    if (self.streamConn != connection) self.streamConn = connection;
     const char *peer = connection.peerDescription.UTF8String;
-    printf("  [host] 已接受连接%s%s\n", peer ? " from " : "", peer ?: "");
+    printf("  [host] 已接受连接%s%s（alpn=%s）\n", peer ? " from " : "", peer ?: "",
+           alpn.UTF8String);
     fflush(stdout);
 }
 
+- (nullable M1QuicTransport *)hostConnectionForALPN:(NSString *)alpn {
+    @synchronized (self.auxConnections) {
+        return self.auxConnections[alpn];
+    }
+}
+
+- (nullable M1QuicTransport *)makeClientAuxTransportWithALPN:(NSString *)alpn {
+    if (self.isHost || self.host.length == 0 || self.port == 0) return nil;
+    M1QuicTransport *t = [[M1QuicTransport alloc] initAsClientToHost:self.host
+                                                                port:self.port
+                                                                alpn:alpn
+                                                        identityPath:self.identityPath
+                                                        identityPass:self.identityPass
+                                                          verifyPeer:YES];
+    t.expectedPeerFingerprint = self.expectedFingerprint;
+    return t;
+}
+
 - (void)quicTransport:(M1QuicTransport *)transport didFailWithError:(NSError *)error {
-    // 已淘汰的旧连接：收尾时取消也会走这里，不能把错误记到新一轮会话头上。
-    if (transport != self.listener && transport != self.streamConn) return;
+    // 子连接失败只影响该子通道，不记到会话头上（D-26：失败降级不掀会话）。
+    if (transport != self.listener && transport != self.streamConn) {
+        NSString *key = transport.negotiatedALPN;
+        BOOL wasAux = NO;
+        if (key) {
+            @synchronized (self.auxConnections) {
+                if (self.auxConnections[key] == transport) {
+                    [self.auxConnections removeObjectForKey:key];
+                    wasAux = YES;
+                }
+            }
+        }
+        if (wasAux) {
+            printf("  [host] 子连接 alpn=%s 断开\n", key.UTF8String);
+            fflush(stdout);
+            if (self.onAuxConnectionClosed) self.onAuxConnectionClosed(key);
+        }
+        return;
+    }
     if (!self.error) self.error = error;
     // 会话中途传输断掉（客户端来不及挥手）：也按会话结束通知一次，
     // 否则 host 只能干等到 --duration-ms 才清理旧管线。
@@ -746,6 +810,11 @@ static NSString *M1CurrentCursorBuiltinName(NSNumber **hotspotX, NSNumber **hots
 
 - (void)quicTransport:(M1QuicTransport *)transport didReceiveDatagram:(NSData *)datagram {
     if (datagram.length == 0) return;
+    // 子连接的数据不归会话层管（音频是 Host→Client 单向下行，客户端上行的包不计入 C0 分流）。
+    if (transport != self.listener && transport != self.streamConn) {
+        self.unroutedDatagrams += 1;
+        return;
+    }
     uint8_t magic = ((const uint8_t *)datagram.bytes)[0];
     if (magic == kMagicControl) {
         self.controlDatagrams += 1;

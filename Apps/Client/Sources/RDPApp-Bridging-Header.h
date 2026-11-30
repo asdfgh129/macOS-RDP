@@ -20,5 +20,6 @@
 #import "M1FrameView.h"
 #import "M1ControlSession.h"
 #import "M1StreamSession.h"
+#import "M1AudioChannel.h"
 
 #endif /* RDPApp_Bridging_Header_h */

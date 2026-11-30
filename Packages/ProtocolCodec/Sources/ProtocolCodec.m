@@ -457,6 +457,80 @@ NSDictionary *P1CursorShapeValidate(NSDictionary *message, NSError **error) {
 
 @end
 
+#pragma mark - 音频包（v2-draft）
+
+const uint8_t    P1AudioMagic = 0x41;          // 'A'
+const uint8_t    P1AudioVersion = 1;
+const NSUInteger P1AudioHeaderSize = 16;
+const NSUInteger P1AudioMaxDatagramBytes = 1180;
+const uint32_t   P1AudioSampleRate = 48000;
+const uint32_t   P1AudioChannels = 2;
+const uint32_t   P1AudioFrameSamples = 480;    // 10ms @48k，AAC-ELD 一帧
+
+static BOOL P1AudioCodecIsKnown(uint8_t codec) {
+    return codec == P1AudioCodecAACELD || codec == P1AudioCodecAACLC;
+}
+
+NSData *P1PackAudioPacket(P1AudioPacket p, NSData *payload, NSError **error) {
+    if (error) *error = nil;
+    if (!P1AudioCodecIsKnown(p.codec)) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"未知音频 codec");
+        return nil;
+    }
+    NSUInteger len = payload.length;
+    if (len > P1AudioMaxDatagramBytes - P1AudioHeaderSize) {
+        if (error) *error = P1Err(P1ProtocolErrorPayloadTooLarge, @"音频载荷超过 1164B");
+        return nil;
+    }
+    NSMutableData *d = [NSMutableData dataWithLength:P1AudioHeaderSize + len];
+    uint8_t *b = d.mutableBytes;
+    b[0] = P1AudioMagic;
+    b[1] = P1AudioVersion;
+    b[2] = p.codec;
+    b[3] = p.flags;
+    P1PutU32(b + 4, p.seq);
+    P1PutU64(b + 8, p.tsUs);
+    if (len > 0) memcpy(b + P1AudioHeaderSize, payload.bytes, len);
+    return d;
+}
+
+BOOL P1UnpackAudioPacket(NSData *datagram, P1AudioPacket *out,
+                         NSData **payload, NSError **error) {
+    if (error) *error = nil;
+    if (![datagram isKindOfClass:[NSData class]] || datagram.length < P1AudioHeaderSize) {
+        if (error) *error = P1Err(P1ProtocolErrorTruncated, @"音频包不足 16B");
+        return NO;
+    }
+    if (datagram.length > P1AudioMaxDatagramBytes) {
+        if (error) *error = P1Err(P1ProtocolErrorPayloadTooLarge, @"音频包超过 1180B");
+        return NO;
+    }
+    const uint8_t *b = datagram.bytes;
+    if (b[0] != P1AudioMagic) {
+        if (error) *error = P1Err(P1ProtocolErrorBadMagic, @"音频包 magic 不符");
+        return NO;
+    }
+    if (b[1] != P1AudioVersion) {
+        if (error) *error = P1Err(P1ProtocolErrorBadVersion, @"音频包版本不符");
+        return NO;
+    }
+    if (!P1AudioCodecIsKnown(b[2])) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"未知音频 codec");
+        return NO;
+    }
+    P1AudioPacket pkt = {0};
+    pkt.codec = b[2];
+    pkt.flags = b[3];
+    pkt.seq = P1GetU32(b + 4);
+    pkt.tsUs = P1GetU64(b + 8);
+    if (out) *out = pkt;
+    if (payload) {
+        *payload = [datagram subdataWithRange:NSMakeRange(P1AudioHeaderSize,
+                                                          datagram.length - P1AudioHeaderSize)];
+    }
+    return YES;
+}
+
 NSArray<NSData *> *P1FragmentPayload(NSData *payload, P1FrameHeader proto, NSError **error) {
     if (error) *error = nil;
     if (payload.length == 0) {

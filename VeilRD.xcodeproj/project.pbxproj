@@ -37,38 +37,43 @@
 		000000000000000000000432 /* M1InputLogic.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000431 /* M1InputLogic.m */; };
 		000000000000000000000434 /* M1InputInjector.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000433 /* M1InputInjector.m */; };
 		000000000000000000000436 /* M1StreamSession.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000435 /* M1StreamSession.m */; };
-		000000000000000000000438 /* P0VDisplayControl.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000437 /* P0VDisplayControl.m */; };
-		00000000000000000000043A /* VDManager.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000439 /* VDManager.m */; };
-		00000000000000000000043C /* ProbeUtil.m in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000043B /* ProbeUtil.m */; };
-		00000000000000000000043E /* ProtocolCodec.m in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000043D /* ProtocolCodec.m */; };
-		000000000000000000000440 /* P1SessionState.m in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000043F /* P1SessionState.m */; };
-		000000000000000000000442 /* P1InputCodec.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000441 /* P1InputCodec.m */; };
-		000000000000000000000444 /* P1Coordinate.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000443 /* P1Coordinate.m */; };
+		000000000000000000000438 /* M1AudioJitterBuffer.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000437 /* M1AudioJitterBuffer.m */; };
+		00000000000000000000043A /* M1AudioEncoder.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000439 /* M1AudioEncoder.m */; };
+		00000000000000000000043C /* M1AudioDecoder.m in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000043B /* M1AudioDecoder.m */; };
+		00000000000000000000043E /* M1AudioPlayer.m in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000043D /* M1AudioPlayer.m */; };
+		000000000000000000000440 /* M1AudioChannel.m in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000043F /* M1AudioChannel.m */; };
+		000000000000000000000442 /* P0VDisplayControl.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000441 /* P0VDisplayControl.m */; };
+		000000000000000000000444 /* VDManager.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000443 /* VDManager.m */; };
+		000000000000000000000446 /* ProbeUtil.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000445 /* ProbeUtil.m */; };
+		000000000000000000000448 /* ProtocolCodec.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000447 /* ProtocolCodec.m */; };
+		00000000000000000000044A /* P1SessionState.m in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000449 /* P1SessionState.m */; };
+		00000000000000000000044C /* P1InputCodec.m in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000044B /* P1InputCodec.m */; };
+		00000000000000000000044E /* P1Coordinate.m in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000044D /* P1Coordinate.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
-		000000000000000000000445 /* PBXContainerItemProxy */ = {
+		00000000000000000000044F /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 000000000000000000000001 /* Project object */;
 			proxyType = 1;
 			remoteGlobalIDString = 000000000000000000000014;
 			remoteInfo = RDPKit;
 		};
-		000000000000000000000446 /* PBXContainerItemProxy */ = {
+		000000000000000000000450 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 000000000000000000000001 /* Project object */;
 			proxyType = 1;
 			remoteGlobalIDString = 000000000000000000000015;
 			remoteInfo = ProtocolCodec;
 		};
-		000000000000000000000447 /* PBXContainerItemProxy */ = {
+		000000000000000000000451 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 000000000000000000000001 /* Project object */;
 			proxyType = 1;
 			remoteGlobalIDString = 000000000000000000000014;
 			remoteInfo = RDPKit;
 		};
-		000000000000000000000448 /* PBXContainerItemProxy */ = {
+		000000000000000000000452 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 000000000000000000000001 /* Project object */;
 			proxyType = 1;
@@ -105,13 +110,18 @@
 		000000000000000000000431 /* Packages/RDPKit/Sources/Input/M1InputLogic.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/RDPKit/Sources/Input/M1InputLogic.m"; sourceTree = SOURCE_ROOT; };
 		000000000000000000000433 /* Packages/RDPKit/Sources/Input/M1InputInjector.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/RDPKit/Sources/Input/M1InputInjector.m"; sourceTree = SOURCE_ROOT; };
 		000000000000000000000435 /* Packages/RDPKit/Sources/Session/M1StreamSession.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/RDPKit/Sources/Session/M1StreamSession.m"; sourceTree = SOURCE_ROOT; };
-		000000000000000000000437 /* P0V-DisplayIsolation/src/P0VDisplayControl.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "P0V-DisplayIsolation/src/P0VDisplayControl.m"; sourceTree = SOURCE_ROOT; };
-		000000000000000000000439 /* P0-TahoeProbe/src/VDManager.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "P0-TahoeProbe/src/VDManager.m"; sourceTree = SOURCE_ROOT; };
-		00000000000000000000043B /* P0-TahoeProbe/src/ProbeUtil.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "P0-TahoeProbe/src/ProbeUtil.m"; sourceTree = SOURCE_ROOT; };
-		00000000000000000000043D /* Packages/ProtocolCodec/Sources/ProtocolCodec.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/ProtocolCodec/Sources/ProtocolCodec.m"; sourceTree = SOURCE_ROOT; };
-		00000000000000000000043F /* Packages/ProtocolCodec/Sources/P1SessionState.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/ProtocolCodec/Sources/P1SessionState.m"; sourceTree = SOURCE_ROOT; };
-		000000000000000000000441 /* Packages/ProtocolCodec/Sources/P1InputCodec.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/ProtocolCodec/Sources/P1InputCodec.m"; sourceTree = SOURCE_ROOT; };
-		000000000000000000000443 /* Packages/ProtocolCodec/Sources/P1Coordinate.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/ProtocolCodec/Sources/P1Coordinate.m"; sourceTree = SOURCE_ROOT; };
+		000000000000000000000437 /* Packages/RDPKit/Sources/Audio/M1AudioJitterBuffer.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/RDPKit/Sources/Audio/M1AudioJitterBuffer.m"; sourceTree = SOURCE_ROOT; };
+		000000000000000000000439 /* Packages/RDPKit/Sources/Audio/M1AudioEncoder.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/RDPKit/Sources/Audio/M1AudioEncoder.m"; sourceTree = SOURCE_ROOT; };
+		00000000000000000000043B /* Packages/RDPKit/Sources/Audio/M1AudioDecoder.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/RDPKit/Sources/Audio/M1AudioDecoder.m"; sourceTree = SOURCE_ROOT; };
+		00000000000000000000043D /* Packages/RDPKit/Sources/Audio/M1AudioPlayer.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/RDPKit/Sources/Audio/M1AudioPlayer.m"; sourceTree = SOURCE_ROOT; };
+		00000000000000000000043F /* Packages/RDPKit/Sources/Audio/M1AudioChannel.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/RDPKit/Sources/Audio/M1AudioChannel.m"; sourceTree = SOURCE_ROOT; };
+		000000000000000000000441 /* P0V-DisplayIsolation/src/P0VDisplayControl.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "P0V-DisplayIsolation/src/P0VDisplayControl.m"; sourceTree = SOURCE_ROOT; };
+		000000000000000000000443 /* P0-TahoeProbe/src/VDManager.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "P0-TahoeProbe/src/VDManager.m"; sourceTree = SOURCE_ROOT; };
+		000000000000000000000445 /* P0-TahoeProbe/src/ProbeUtil.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "P0-TahoeProbe/src/ProbeUtil.m"; sourceTree = SOURCE_ROOT; };
+		000000000000000000000447 /* Packages/ProtocolCodec/Sources/ProtocolCodec.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/ProtocolCodec/Sources/ProtocolCodec.m"; sourceTree = SOURCE_ROOT; };
+		000000000000000000000449 /* Packages/ProtocolCodec/Sources/P1SessionState.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/ProtocolCodec/Sources/P1SessionState.m"; sourceTree = SOURCE_ROOT; };
+		00000000000000000000044B /* Packages/ProtocolCodec/Sources/P1InputCodec.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/ProtocolCodec/Sources/P1InputCodec.m"; sourceTree = SOURCE_ROOT; };
+		00000000000000000000044D /* Packages/ProtocolCodec/Sources/P1Coordinate.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = "Packages/ProtocolCodec/Sources/P1Coordinate.m"; sourceTree = SOURCE_ROOT; };
 		000000000000000000000020 /* veild-host-daemon */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "veild-host-daemon"; sourceTree = BUILT_PRODUCTS_DIR; };
 		000000000000000000000021 /* veild-host-agent */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "veild-host-agent"; sourceTree = BUILT_PRODUCTS_DIR; };
 		000000000000000000000022 /* VeilRD */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "VeilRD"; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -144,14 +154,14 @@
 		000000000000000000000002 = {
 			isa = PBXGroup;
 			children = (
-				000000000000000000000449 /* Apps */,
-				00000000000000000000044A /* Packages */,
-				00000000000000000000044B /* Probes */,
+				000000000000000000000453 /* Apps */,
+				000000000000000000000454 /* Packages */,
+				000000000000000000000455 /* Probes */,
 				000000000000000000000003 /* Products */,
 			);
 			sourceTree = "<group>";
 		};
-		00000000000000000000044C /* HostDaemon */ = {
+		000000000000000000000456 /* HostDaemon */ = {
 			isa = PBXGroup;
 			children = (
 				000000000000000000000401,
@@ -159,7 +169,7 @@
 			path = "Apps/HostDaemon";
 			sourceTree = "<group>";
 		};
-		00000000000000000000044D /* HostAgent */ = {
+		000000000000000000000457 /* HostAgent */ = {
 			isa = PBXGroup;
 			children = (
 				000000000000000000000402,
@@ -167,7 +177,7 @@
 			path = "Apps/HostAgent";
 			sourceTree = "<group>";
 		};
-		00000000000000000000044E /* Client */ = {
+		000000000000000000000458 /* Client */ = {
 			isa = PBXGroup;
 			children = (
 				000000000000000000000403,
@@ -176,17 +186,17 @@
 			path = "Apps/Client";
 			sourceTree = "<group>";
 		};
-		000000000000000000000449 /* Apps */ = {
+		000000000000000000000453 /* Apps */ = {
 			isa = PBXGroup;
 			children = (
-				00000000000000000000044C,
-				00000000000000000000044D,
-				00000000000000000000044E,
+				000000000000000000000456,
+				000000000000000000000457,
+				000000000000000000000458,
 			);
 			name = Apps;
 			sourceTree = "<group>";
 		};
-		00000000000000000000044F /* Common */ = {
+		000000000000000000000459 /* Common */ = {
 			isa = PBXGroup;
 			children = (
 				000000000000000000000409,
@@ -194,7 +204,7 @@
 			path = "Packages/RDPKit/Sources/Common";
 			sourceTree = "<group>";
 		};
-		000000000000000000000450 /* Capture */ = {
+		00000000000000000000045A /* Capture */ = {
 			isa = PBXGroup;
 			children = (
 				00000000000000000000040B,
@@ -202,7 +212,7 @@
 			path = "Packages/RDPKit/Sources/Capture";
 			sourceTree = "<group>";
 		};
-		000000000000000000000451 /* Codec */ = {
+		00000000000000000000045B /* Codec */ = {
 			isa = PBXGroup;
 			children = (
 				00000000000000000000040D,
@@ -210,7 +220,7 @@
 			path = "Packages/RDPKit/Sources/Codec";
 			sourceTree = "<group>";
 		};
-		000000000000000000000452 /* Frame */ = {
+		00000000000000000000045C /* Frame */ = {
 			isa = PBXGroup;
 			children = (
 				00000000000000000000040F,
@@ -220,7 +230,7 @@
 			path = "Packages/RDPKit/Sources/Frame";
 			sourceTree = "<group>";
 		};
-		000000000000000000000453 /* Transport */ = {
+		00000000000000000000045D /* Transport */ = {
 			isa = PBXGroup;
 			children = (
 				000000000000000000000415,
@@ -233,7 +243,7 @@
 			path = "Packages/RDPKit/Sources/Transport";
 			sourceTree = "<group>";
 		};
-		000000000000000000000454 /* Control */ = {
+		00000000000000000000045E /* Control */ = {
 			isa = PBXGroup;
 			children = (
 				000000000000000000000421,
@@ -243,7 +253,7 @@
 			path = "Packages/RDPKit/Sources/Control";
 			sourceTree = "<group>";
 		};
-		000000000000000000000455 /* Display */ = {
+		00000000000000000000045F /* Display */ = {
 			isa = PBXGroup;
 			children = (
 				000000000000000000000427,
@@ -255,7 +265,7 @@
 			path = "Packages/RDPKit/Sources/Display";
 			sourceTree = "<group>";
 		};
-		000000000000000000000456 /* Input */ = {
+		000000000000000000000460 /* Input */ = {
 			isa = PBXGroup;
 			children = (
 				000000000000000000000431,
@@ -264,7 +274,7 @@
 			path = "Packages/RDPKit/Sources/Input";
 			sourceTree = "<group>";
 		};
-		000000000000000000000457 /* Session */ = {
+		000000000000000000000461 /* Session */ = {
 			isa = PBXGroup;
 			children = (
 				000000000000000000000435,
@@ -272,61 +282,74 @@
 			path = "Packages/RDPKit/Sources/Session";
 			sourceTree = "<group>";
 		};
-		000000000000000000000458 /* Platform */ = {
+		000000000000000000000462 /* Audio */ = {
 			isa = PBXGroup;
 			children = (
 				000000000000000000000437,
 				000000000000000000000439,
 				00000000000000000000043B,
+				00000000000000000000043D,
+				00000000000000000000043F,
+			);
+			path = "Packages/RDPKit/Sources/Audio";
+			sourceTree = "<group>";
+		};
+		000000000000000000000463 /* Platform */ = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000441,
+				000000000000000000000443,
+				000000000000000000000445,
 			);
 			name = Platform;
 			sourceTree = "<group>";
 		};
-		000000000000000000000459 /* RDPKit */ = {
-			isa = PBXGroup;
-			children = (
-				00000000000000000000044F,
-				000000000000000000000450,
-				000000000000000000000451,
-				000000000000000000000452,
-				000000000000000000000453,
-				000000000000000000000454,
-				000000000000000000000455,
-				000000000000000000000456,
-				000000000000000000000457,
-				000000000000000000000458,
-			);
-			path = "Packages/RDPKit";
-			sourceTree = "<group>";
-		};
-		00000000000000000000045A /* ProtocolCodec */ = {
-			isa = PBXGroup;
-			children = (
-				00000000000000000000043D,
-				00000000000000000000043F,
-				000000000000000000000441,
-				000000000000000000000443,
-			);
-			path = "Packages/ProtocolCodec";
-			sourceTree = "<group>";
-		};
-		00000000000000000000044A /* Packages */ = {
+		000000000000000000000464 /* RDPKit */ = {
 			isa = PBXGroup;
 			children = (
 				000000000000000000000459,
 				00000000000000000000045A,
+				00000000000000000000045B,
+				00000000000000000000045C,
+				00000000000000000000045D,
+				00000000000000000000045E,
+				00000000000000000000045F,
+				000000000000000000000460,
+				000000000000000000000461,
+				000000000000000000000462,
+				000000000000000000000463,
+			);
+			path = "Packages/RDPKit";
+			sourceTree = "<group>";
+		};
+		000000000000000000000465 /* ProtocolCodec */ = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000447,
+				000000000000000000000449,
+				00000000000000000000044B,
+				00000000000000000000044D,
+			);
+			path = "Packages/ProtocolCodec";
+			sourceTree = "<group>";
+		};
+		000000000000000000000454 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000464,
+				000000000000000000000465,
 			);
 			name = Packages;
 			sourceTree = "<group>";
 		};
-		00000000000000000000044B /* Probes */ = {
+		000000000000000000000455 /* Probes */ = {
 			isa = PBXGroup;
 			children = (
 			);
 			path = "P0V-RootDaemon";
 			sourceTree = "<group>";
 		};
-		00000000000000000000045B /* Products */ = {
+		000000000000000000000466 /* Products */ = {
 			isa = PBXGroup;
 			children = (
 				000000000000000000000020,
@@ -366,8 +389,8 @@
 			buildRules = (
 			);
 			dependencies = (
-				00000000000000000000045C,
-				00000000000000000000045D,
+				000000000000000000000467,
+				000000000000000000000468,
 			);
 			name = veild-host-agent;
 			productName = veild-host-agent;
@@ -384,8 +407,8 @@
 			buildRules = (
 			);
 			dependencies = (
-				00000000000000000000045E,
-				00000000000000000000045F,
+				000000000000000000000469,
+				00000000000000000000046A,
 			);
 			name = VeilRD;
 			productName = VeilRD;
@@ -525,6 +548,11 @@
 				000000000000000000000438,
 				00000000000000000000043A,
 				00000000000000000000043C,
+				00000000000000000000043E,
+				000000000000000000000440,
+				000000000000000000000442,
+				000000000000000000000444,
+				000000000000000000000446,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -532,35 +560,35 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				00000000000000000000043E,
-				000000000000000000000440,
-				000000000000000000000442,
-				000000000000000000000444,
+				000000000000000000000448,
+				00000000000000000000044A,
+				00000000000000000000044C,
+				00000000000000000000044E,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
-		00000000000000000000045C /* PBXTargetDependency */ = {
+		000000000000000000000467 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 000000000000000000000014 /* RDPKit */;
-			targetProxy = 000000000000000000000445 /* PBXContainerItemProxy */;
+			targetProxy = 00000000000000000000044F /* PBXContainerItemProxy */;
 		};
-		00000000000000000000045D /* PBXTargetDependency */ = {
+		000000000000000000000468 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 000000000000000000000015 /* ProtocolCodec */;
-			targetProxy = 000000000000000000000446 /* PBXContainerItemProxy */;
+			targetProxy = 000000000000000000000450 /* PBXContainerItemProxy */;
 		};
-		00000000000000000000045E /* PBXTargetDependency */ = {
+		000000000000000000000469 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 000000000000000000000014 /* RDPKit */;
-			targetProxy = 000000000000000000000447 /* PBXContainerItemProxy */;
+			targetProxy = 000000000000000000000451 /* PBXContainerItemProxy */;
 		};
-		00000000000000000000045F /* PBXTargetDependency */ = {
+		00000000000000000000046A /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 000000000000000000000015 /* ProtocolCodec */;
-			targetProxy = 000000000000000000000448 /* PBXContainerItemProxy */;
+			targetProxy = 000000000000000000000452 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -606,6 +634,7 @@
 					"$(SRCROOT)/Packages/RDPKit/Sources/Display",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Input",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Session",
+					"$(SRCROOT)/Packages/RDPKit/Sources/Audio",
 					"$(SRCROOT)/Packages/ProtocolCodec/Sources",
 					"$(SRCROOT)/M1-Skeleton/src",
 					"$(SRCROOT)/P1-ClientProbe/src",
@@ -647,6 +676,7 @@
 					"$(SRCROOT)/Packages/RDPKit/Sources/Display",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Input",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Session",
+					"$(SRCROOT)/Packages/RDPKit/Sources/Audio",
 					"$(SRCROOT)/Packages/ProtocolCodec/Sources",
 					"$(SRCROOT)/M1-Skeleton/src",
 					"$(SRCROOT)/P1-ClientProbe/src",
@@ -688,6 +718,7 @@
 					"$(SRCROOT)/Packages/RDPKit/Sources/Display",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Input",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Session",
+					"$(SRCROOT)/Packages/RDPKit/Sources/Audio",
 					"$(SRCROOT)/Packages/ProtocolCodec/Sources",
 					"$(SRCROOT)/M1-Skeleton/src",
 					"$(SRCROOT)/P1-ClientProbe/src",
@@ -728,6 +759,12 @@
 					"IOSurface",
 					"-framework",
 					"AppKit",
+					"-framework",
+					"AudioToolbox",
+					"-framework",
+					"AudioUnit",
+					"-framework",
+					"CoreAudio",
 				);
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -747,6 +784,7 @@
 					"$(SRCROOT)/Packages/RDPKit/Sources/Display",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Input",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Session",
+					"$(SRCROOT)/Packages/RDPKit/Sources/Audio",
 					"$(SRCROOT)/Packages/ProtocolCodec/Sources",
 					"$(SRCROOT)/M1-Skeleton/src",
 					"$(SRCROOT)/P1-ClientProbe/src",
@@ -787,6 +825,12 @@
 					"IOSurface",
 					"-framework",
 					"AppKit",
+					"-framework",
+					"AudioToolbox",
+					"-framework",
+					"AudioUnit",
+					"-framework",
+					"CoreAudio",
 				);
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -806,6 +850,7 @@
 					"$(SRCROOT)/Packages/RDPKit/Sources/Display",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Input",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Session",
+					"$(SRCROOT)/Packages/RDPKit/Sources/Audio",
 					"$(SRCROOT)/Packages/ProtocolCodec/Sources",
 					"$(SRCROOT)/M1-Skeleton/src",
 					"$(SRCROOT)/P1-ClientProbe/src",
@@ -846,6 +891,12 @@
 					"IOKit",
 					"-framework",
 					"IOSurface",
+					"-framework",
+					"AudioToolbox",
+					"-framework",
+					"AudioUnit",
+					"-framework",
+					"CoreAudio",
 				);
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -867,6 +918,7 @@
 					"$(SRCROOT)/Packages/RDPKit/Sources/Display",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Input",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Session",
+					"$(SRCROOT)/Packages/RDPKit/Sources/Audio",
 					"$(SRCROOT)/Packages/ProtocolCodec/Sources",
 					"$(SRCROOT)/M1-Skeleton/src",
 					"$(SRCROOT)/P1-ClientProbe/src",
@@ -907,6 +959,12 @@
 					"IOKit",
 					"-framework",
 					"IOSurface",
+					"-framework",
+					"AudioToolbox",
+					"-framework",
+					"AudioUnit",
+					"-framework",
+					"CoreAudio",
 				);
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -928,6 +986,7 @@
 					"$(SRCROOT)/Packages/RDPKit/Sources/Display",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Input",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Session",
+					"$(SRCROOT)/Packages/RDPKit/Sources/Audio",
 					"$(SRCROOT)/Packages/ProtocolCodec/Sources",
 					"$(SRCROOT)/M1-Skeleton/src",
 					"$(SRCROOT)/P1-ClientProbe/src",
@@ -959,6 +1018,7 @@
 					"$(SRCROOT)/Packages/RDPKit/Sources/Display",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Input",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Session",
+					"$(SRCROOT)/Packages/RDPKit/Sources/Audio",
 					"$(SRCROOT)/Packages/ProtocolCodec/Sources",
 					"$(SRCROOT)/M1-Skeleton/src",
 					"$(SRCROOT)/P1-ClientProbe/src",
@@ -990,6 +1050,7 @@
 					"$(SRCROOT)/Packages/RDPKit/Sources/Display",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Input",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Session",
+					"$(SRCROOT)/Packages/RDPKit/Sources/Audio",
 					"$(SRCROOT)/Packages/ProtocolCodec/Sources",
 					"$(SRCROOT)/M1-Skeleton/src",
 					"$(SRCROOT)/P1-ClientProbe/src",
@@ -1021,6 +1082,7 @@
 					"$(SRCROOT)/Packages/RDPKit/Sources/Display",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Input",
 					"$(SRCROOT)/Packages/RDPKit/Sources/Session",
+					"$(SRCROOT)/Packages/RDPKit/Sources/Audio",
 					"$(SRCROOT)/Packages/ProtocolCodec/Sources",
 					"$(SRCROOT)/M1-Skeleton/src",
 					"$(SRCROOT)/P1-ClientProbe/src",

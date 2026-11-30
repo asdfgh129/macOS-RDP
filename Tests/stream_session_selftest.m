@@ -9,8 +9,26 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <math.h>
 #import "M1QuicTransport.h"
 #import "M1StreamSession.h"
+#import "M1AudioChannel.h"
+#import "ProtocolCodec.h"
+
+// 音频子连接收包探针（C1：Host→Client 'A' datagram）。
+@interface AudioProbeDelegate : NSObject <M1QuicTransportDelegate>
+@property (nonatomic, strong, nullable) NSData *lastDatagram;
+@property (nonatomic, assign) BOOL failed;
+@end
+
+@implementation AudioProbeDelegate
+- (void)quicTransport:(M1QuicTransport *)transport didReceiveDatagram:(NSData *)datagram {
+    self.lastDatagram = datagram;
+}
+- (void)quicTransport:(M1QuicTransport *)transport didFailWithError:(NSError *)error {
+    self.failed = YES;
+}
+@end
 
 static BOOL WaitForStreaming(M1StreamNode *node, NSTimeInterval budget) {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:budget];
@@ -42,6 +60,8 @@ int main(int argc, const char *argv[]) {
         host.identityPass = pass;
         host.localFingerprint = fp;
         host.features = @[ M1FeatureCursor ];
+        // M4.2/A-15：同一端口同时接受 C1 音频子连接（按 ALPN 归类）。
+        host.hostALPNs = @[ @"rdp1", @"rdp1-audio" ];
         host.displayProvider = ^NSArray<NSDictionary *> *(NSDictionary *message, NSError **perr) {
             (void)message; (void)perr;
             return @[@{@"displayID": @8888, @"w": @1280, @"h": @720, @"synthetic": @YES},
@@ -167,6 +187,116 @@ int main(int argc, const char *argv[]) {
             }
         } else {
             printf("光标包：无可用主屏，跳过端到端（协商已启用）\n");
+        }
+
+        // M4.2：多 ALPN 子连接（A-15/R-2）。client 用同一身份/指纹拨 rdp1-audio，
+        // host 按协商 ALPN 归类（不劫持主会话），再下发一条 'A' 音频包验证往返。
+        M1QuicTransport *audio = [client makeClientAuxTransportWithALPN:@"rdp1-audio"];
+        AudioProbeDelegate *audioProbe = [AudioProbeDelegate new];
+        if (!audio) {
+            fprintf(stderr, "✗ 无法创建音频子连接（host/port 未记录）\n");
+            [host shutdown]; [client shutdown];
+            return 14;
+        }
+        audio.delegate = audioProbe;
+        [audio start];
+        BOOL audioReady = [audio waitUntilReadyTimeoutMs:8000];
+        M1QuicTransport *hostAudio = nil;
+        NSDate *auxDeadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+        while ([auxDeadline timeIntervalSinceNow] > 0) {
+            hostAudio = [host hostConnectionForALPN:@"rdp1-audio"];
+            if (hostAudio) break;
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        if (!audioReady || audioProbe.failed || hostAudio == nil ||
+            ![audio.negotiatedALPN isEqualToString:@"rdp1-audio"] ||
+            ![hostAudio.negotiatedALPN isEqualToString:@"rdp1-audio"]) {
+            fprintf(stderr, "✗ 音频子连接失败：ready=%d failed=%d hostConn=%s alpn=%s\n",
+                    audioReady, audioProbe.failed, hostAudio ? "有" : "无",
+                    audio.negotiatedALPN.UTF8String ?: "(none)");
+            [audio cancel]; [host shutdown]; [client shutdown];
+            return 15;
+        }
+        P1AudioPacket apkt = { .codec = P1AudioCodecAACELD, .flags = 0, .seq = 7,
+                               .tsUs = 1700000000000000ULL };
+        uint8_t tone[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+        NSData *audioDatagram = P1PackAudioPacket(apkt,
+                                                  [NSData dataWithBytes:tone length:4], NULL);
+        [hostAudio sendDatagram:audioDatagram error:NULL];
+        NSDate *audioDeadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+        while ([audioDeadline timeIntervalSinceNow] > 0 && audioProbe.lastDatagram == nil) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        P1AudioPacket got = {0};
+        NSData *gotPayload = nil;
+        BOOL gotOK = audioProbe.lastDatagram != nil &&
+                     P1UnpackAudioPacket(audioProbe.lastDatagram, &got, &gotPayload, NULL) &&
+                     got.seq == 7 && got.tsUs == apkt.tsUs &&
+                     [gotPayload isEqualToData:[NSData dataWithBytes:tone length:4]];
+        if (!gotOK) {
+            fprintf(stderr, "✗ 音频包未按 C1 到达或字段不符\n");
+            [audio cancel]; [host shutdown]; [client shutdown];
+            return 16;
+        }
+        printf("音频子连接：alpn=%s seq=%u 往返 OK\n",
+               audio.negotiatedALPN.UTF8String, got.seq);
+        [audio cancel];
+
+        // M4.2 闭环：Host 编码（合成 440Hz 正弦）→ C1 'A' → Client 抖动缓冲 → 解码。
+        // playbackEnabled=NO：测试机不出声，仍走完整收包/缓冲/解码路径。
+        __block M1AudioHostChannel *hostAudioCh = nil;
+        uint64_t audioBaseUs =
+            (uint64_t)llround([[NSDate date] timeIntervalSince1970] * 1e6) + 20000;
+        host.onAuxConnection = ^(NSString *alpn, M1QuicTransport *connection) {
+            if (![alpn isEqualToString:@"rdp1-audio"]) return;
+            M1AudioHostChannel *ch = [[M1AudioHostChannel alloc] initWithTransport:connection];
+            NSError *he = nil;
+            if (![ch startWithError:&he]) {
+                fprintf(stderr, "  [音频] host 通道启动失败: %s\n",
+                        he.localizedDescription.UTF8String ?: "?");
+                return;
+            }
+            hostAudioCh = ch;
+            // 10 帧 = 100ms 跨度，低于抖动缓冲 120ms 硬上限；真实采集也是 10ms 一包。
+            for (int c = 0; c < 10; c++) {
+                NSMutableData *pcm = [NSMutableData dataWithLength:480 * 2 * 4];
+                float *d = pcm.mutableBytes;
+                for (int i = 0; i < 480; i++) {
+                    float s = (float)(0.2 * sin(2.0 * M_PI * 440.0 *
+                                                (double)(c * 480 + i) / 48000.0));
+                    d[i * 2] = s;
+                    d[i * 2 + 1] = s;
+                }
+                [ch handleInterleavedPCM:pcm frames:480
+                               startTsUs:audioBaseUs + (uint64_t)c * 10000ULL];
+            }
+        };
+        M1AudioClientChannel *audioClient = [[M1AudioClientChannel alloc] initWithNode:client];
+        audioClient.playbackEnabled = NO;
+        if (![audioClient startWithError:&err]) {
+            fprintf(stderr, "✗ 音频客户端通道启动失败: %s\n",
+                    err.localizedDescription.UTF8String ?: "unknown");
+            [host shutdown]; [client shutdown];
+            return 17;
+        }
+        NSDate *audioChDeadline = [NSDate dateWithTimeIntervalSinceNow:6.0];
+        while ([audioChDeadline timeIntervalSinceNow] > 0 && audioClient.packetsDecoded < 10) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        printf("音频闭环：host sent=%llu client 收=%llu 解码=%llu 丢=%llu 迟到丢=%llu 缓冲=%.1fms\n",
+               hostAudioCh.packetsSent, audioClient.datagramsReceived,
+               audioClient.packetsDecoded, audioClient.packetsLost,
+               audioClient.lateDrops, audioClient.targetBufferMs);
+        [audioClient stop];
+        if (!hostAudioCh || hostAudioCh.packetsSent < 8 || audioClient.packetsDecoded < 8 ||
+            audioClient.packetsLost != 0) {
+            fprintf(stderr, "✗ 音频闭环未通过（host=%llu decoded=%llu）\n",
+                    hostAudioCh.packetsSent, audioClient.packetsDecoded);
+            [host shutdown]; [client shutdown];
+            return 18;
         }
 
         // A-02 时钟同步探针由客户端进入 STREAMING 后投递到主队列，这里让主队列跑起来。

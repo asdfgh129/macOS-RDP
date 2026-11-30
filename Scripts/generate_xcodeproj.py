@@ -4,7 +4,7 @@
 # 第 4 轮：加入 Session 共享节点层与 Platform（P0V/VD/ProbeUtil）源文件。
 from pathlib import Path
 
-ROOT = Path("/Volumes/Data/Code/macOS-RDP")
+ROOT = Path(__file__).resolve().parent.parent  # 按脚本位置推导仓库根，避免硬编码路径
 OUT = ROOT / "VeilRD.xcodeproj/project.pbxproj"
 
 P = "000000000000000000000"
@@ -20,6 +20,7 @@ RDKIT = {
     "Display": ["M1RDPDriver", "M1DriverLogic", "M1ScreenLock", "M1WindowLayout", "M1FrameView"],
     "Input": ["M1InputLogic", "M1InputInjector"],
     "Session": ["M1StreamSession"],
+    "Audio": ["M1AudioJitterBuffer", "M1AudioEncoder", "M1AudioDecoder", "M1AudioPlayer", "M1AudioChannel"],
 }
 PROTO = ["ProtocolCodec", "P1SessionState", "P1InputCodec", "P1Coordinate"]
 # M1RDPDriver 依赖的显示配置实现（来自探针目录，不搬文件）
@@ -311,7 +312,7 @@ HEADERS = [
     "$(SRCROOT)/Packages/RDPKit/Sources/Codec", "$(SRCROOT)/Packages/RDPKit/Sources/Frame",
     "$(SRCROOT)/Packages/RDPKit/Sources/Transport", "$(SRCROOT)/Packages/RDPKit/Sources/Control",
     "$(SRCROOT)/Packages/RDPKit/Sources/Display", "$(SRCROOT)/Packages/RDPKit/Sources/Input",
-    "$(SRCROOT)/Packages/RDPKit/Sources/Session",
+    "$(SRCROOT)/Packages/RDPKit/Sources/Session", "$(SRCROOT)/Packages/RDPKit/Sources/Audio",
     "$(SRCROOT)/Packages/ProtocolCodec/Sources", "$(SRCROOT)/M1-Skeleton/src",
     "$(SRCROOT)/P1-ClientProbe/src", "$(SRCROOT)/P0-TahoeProbe/src",
     "$(SRCROOT)/P0V-DisplayIsolation/src", "$(SRCROOT)/P0V-RootDaemon/src",
@@ -324,9 +325,11 @@ def flags(*names):
     return out
 daemon_fw = flags("Foundation","ApplicationServices","CoreGraphics","CoreVideo","ScreenCaptureKit","IOKit")
 agent_fw = flags("Foundation","ApplicationServices","CoreGraphics","CoreVideo","CoreMedia","ScreenCaptureKit",
-                 "VideoToolbox","Network","Security","QuartzCore","CoreImage","ImageIO","IOKit","IOSurface","AppKit")
+                 "VideoToolbox","Network","Security","QuartzCore","CoreImage","ImageIO","IOKit","IOSurface","AppKit",
+                 "AudioToolbox","AudioUnit","CoreAudio")
 client_fw = flags("Foundation","ApplicationServices","Cocoa","CoreGraphics","CoreVideo","CoreMedia",
-                  "ScreenCaptureKit","VideoToolbox","Network","Security","QuartzCore","CoreImage","ImageIO","IOKit","IOSurface")
+                  "ScreenCaptureKit","VideoToolbox","Network","Security","QuartzCore","CoreImage","ImageIO","IOKit","IOSurface",
+                  "AudioToolbox","AudioUnit","CoreAudio")
 def app_cfg(name, frameworks, swift=False):
     s = {"HEADER_SEARCH_PATHS":HEADERS, "OTHER_LDFLAGS":frameworks, "PRODUCT_NAME":'"$(TARGET_NAME)"', "SKIP_INSTALL":"YES"}
     if swift:

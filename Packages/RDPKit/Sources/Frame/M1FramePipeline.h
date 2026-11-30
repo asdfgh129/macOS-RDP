@@ -30,6 +30,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) int32_t maxBitrate;           // 0 = 按 bpp 推导
 @property (nonatomic, assign) double keyframeIntervalSec;   // 默认 2.0
 @property (nonatomic, assign) BOOL showsCursor;             // 默认 NO
+// M4.2：随该屏的 SCK 流一并采集系统音频（同一次屏幕录制授权）。
+// 只应在一块屏的管线上开启——多开会在 SCK 侧重复采同一份系统音频。
+@property (nonatomic, assign) BOOL capturesAudio;           // 默认 NO
 // >0 时降采样到该像素尺寸；0 = 屏幕原始尺寸。用于对齐 D-10 的 1080p 目标档。
 @property (nonatomic, assign) int32_t outputWidth;
 @property (nonatomic, assign) int32_t outputHeight;
@@ -65,6 +68,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 // 请求下一帧关键帧（接收端丢帧后调用）。
 - (void)requestKeyframe;
+
+// 系统音频样本（capturesAudio=YES 时）：在采集串行队列回调，sampleBuffer 仅回调期间有效。
+// 必须在 start 之前设置。
+@property (nonatomic, copy, nullable) void (^onAudioSample)(CMSampleBufferRef sampleBuffer);
 
 @property (nonatomic, readonly, getter=isRunning) BOOL running;
 @property (nonatomic, readonly) CGDirectDisplayID displayID;   // 采集源屏（帧头里同值）

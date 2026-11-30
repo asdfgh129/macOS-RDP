@@ -55,6 +55,11 @@ typedef NS_ENUM(NSInteger, M1QuicState) {
 - (void)quicTransport:(M1QuicTransport *)transport didFailWithError:(NSError *)error;
 // 服务端专用：接受了一条入站连接。
 - (void)quicTransport:(M1QuicTransport *)transport didAcceptConnection:(M1QuicTransport *)connection;
+// 多 ALPN 监听（D-26）：握手完成、TLS 协商出 ALPN 后才回调，connection.negotiatedALPN 已填好。
+// 单 ALPN listener 仍走上面那条旧回调（接受即回调，保留失败早通知的语义）。
+- (void)quicTransport:(M1QuicTransport *)transport
+   didAcceptConnection:(M1QuicTransport *)connection
+                  alpn:(NSString *)alpn;
 @end
 
 @interface M1QuicTransportStats : NSObject
@@ -101,6 +106,16 @@ typedef NS_ENUM(NSInteger, M1QuicState) {
                         identityPass:(nullable NSString *)identityPass
                           verifyPeer:(BOOL)verifyPeer;
 
+// 多 ALPN 监听（M4.2，D-26/A-15）：客户端把 C0/C1/C2 拨到同一端口，
+// 这里一次 TLS 配置里注册全部 ALPN，入站连接握手完成后按协商结果归类，
+// 每个 ALPN 只保留一条（同 ALPN 新连接替换旧连接，覆盖握手阶段卡死的重试）。
+// 第一个元素视为主 ALPN（旧口径）。
+- (instancetype)initAsListenerOnPort:(uint16_t)port
+                               alpns:(NSArray<NSString *> *)alpns
+                        identityPath:(NSString *)identityPath
+                        identityPass:(nullable NSString *)identityPass
+                          verifyPeer:(BOOL)verifyPeer;
+
 - (instancetype)init NS_UNAVAILABLE;
 
 @property (nonatomic, weak, nullable) id<M1QuicTransportDelegate> delegate;
@@ -119,7 +134,13 @@ typedef NS_ENUM(NSInteger, M1QuicState) {
 // 当前连接可用的最大 datagram 载荷（含我们自己的 16B 帧头）。0 = 尚未协商出来。
 @property (nonatomic, readonly) NSUInteger maxDatagramPayload;
 // 服务端：接受入站连接后产生的连接对象（客户端角色对象自身持有连接）。
+// 多 ALPN 时等价于 acceptedConnections 里的主 ALPN 那条（兼容旧调用方）。
 @property (nonatomic, readonly, nullable) M1QuicTransport *acceptedConnection;
+// 多 ALPN：本次握手协商出的 ALPN（客户端/服务端握手 ready 后才有值）。
+@property (nonatomic, readonly, copy, nullable) NSString *negotiatedALPN;
+// 多 ALPN：当前按 ALPN 归类的入站连接快照（rdp1 / rdp1-audio / rdp1-clip）。
+@property (nonatomic, readonly, copy) NSArray<M1QuicTransport *> *acceptedConnections;
+- (nullable M1QuicTransport *)connectionForALPN:(NSString *)alpn;
 // 入站连接的对端 "IP:port"（仅 accepted 连接有值），用于日志确认是谁连进来。
 @property (nonatomic, readonly, copy, nullable) NSString *peerDescription;
 // 入站连接指回监听对象，连接失败/取消时由子对象把父对象的 acceptedConnection 置 nil，

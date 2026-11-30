@@ -142,6 +142,42 @@ NSDictionary * _Nullable P1CursorShapeValidate(NSDictionary *message,
 - (NSArray<NSString *> *)shapeIDs;
 @end
 
+#pragma mark - 音频包（v2-draft，PROTOCOL.md §4.2）
+
+// 音频走独立 C1 连接（ALPN rdp1-audio），一 datagram 一帧，100 pkt/s。
+// 头 16 字节大端；载荷上限 1180-16，给 QUIC/UDP 头留余量。
+extern const uint8_t    P1AudioMagic;              // 0x41 'A'
+extern const uint8_t    P1AudioVersion;            // 1
+extern const NSUInteger P1AudioHeaderSize;         // 16
+extern const NSUInteger P1AudioMaxDatagramBytes;   // 1180
+extern const uint32_t   P1AudioSampleRate;         // 48000
+extern const uint32_t   P1AudioChannels;           // 2
+extern const uint32_t   P1AudioFrameSamples;       // 480（AAC-ELD 10ms）
+
+typedef NS_ENUM(uint8_t, P1AudioCodec) {
+    P1AudioCodecAACELD = 1,
+    P1AudioCodecAACLC = 2,
+};
+
+typedef NS_OPTIONS(uint8_t, P1AudioFlags) {
+    P1AudioFlagDiscontinuity = 1 << 0,   // 编码器重建/切码后的首包
+};
+
+typedef struct {
+    uint8_t  codec;
+    uint8_t  flags;
+    uint32_t seq;
+    uint64_t tsUs;    // 采集时刻（Host epoch 微秒，与帧头 capturedAtUs 同语义）
+} P1AudioPacket;
+
+// 打包：校验 codec 白名单与总长；失败返回 nil（载荷过大/空载荷之外的错误交给上层处理）。
+NSData * _Nullable P1PackAudioPacket(P1AudioPacket p, NSData *payload,
+                                     NSError * _Nullable * _Nullable error);
+// 解包：长度不足/超 1180、magic/version/codec 不符即失败；payload 可空载荷。
+BOOL P1UnpackAudioPacket(NSData *datagram, P1AudioPacket *out,
+                         NSData * _Nullable * _Nullable payload,
+                         NSError * _Nullable * _Nullable error);
+
 // 把一帧编码数据切成若干分片，每片已带好 26 字节头并返回完整可发送的 NSData。
 // 分片载荷上限 P1FrameMaxPayload，片段数上限 P1FrameMaxFragments。
 NSArray<NSData *> * _Nullable P1FragmentPayload(NSData *payload,

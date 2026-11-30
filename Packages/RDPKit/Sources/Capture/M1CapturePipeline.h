@@ -20,6 +20,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
+#import <CoreMedia/CoreMedia.h>
 #import "M1PipelineTypes.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -27,7 +28,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface M1CaptureConfig : NSObject
 @property (nonatomic, assign) int32_t targetFps;    // 默认 20（D-10 档位）
 @property (nonatomic, assign) BOOL showsCursor;     // 默认 NO，光标走独立通道（FR-10）
-@property (nonatomic, assign) BOOL capturesAudio;   // 默认 NO，音频为 M4
+@property (nonatomic, assign) BOOL capturesAudio;   // 默认 NO；M4.2 音频下行（FR-11）
 @property (nonatomic, assign) int32_t queueDepth;   // 默认 4
 // >0 时把采集输出降采样到该像素尺寸（取偶数）；0 = 用屏幕原始尺寸 × pointPixelScale。
 // 用途：在 3440×1440 这类物理屏上验证 1080p 目标档，避免测的永远不是目标分辨率。
@@ -57,6 +58,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (BOOL)start:(NSError * _Nullable * _Nullable)error;
 - (void)stop;
+
+// 系统音频（M4.2）：capturesAudio=YES 时随 SCK 流一并采集（48 kHz 立体声 LPCM），
+// 在采集串行队列回调；sampleBuffer 只在回调期间有效。
+// 只对 SCK 后端有效——CGDisplayStream/CGImage 回退后端不产出音频。
+@property (nonatomic, copy, nullable) void (^onAudioSample)(CMSampleBufferRef sampleBuffer);
 
 // 实际输出像素尺寸（已按 pointPixelScale 换算并取偶数）。start 成功后有效。
 @property (nonatomic, readonly) int32_t pixelWidth;

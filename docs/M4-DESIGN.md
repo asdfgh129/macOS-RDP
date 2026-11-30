@@ -294,7 +294,7 @@ macOS 没有公开 API 从系统层取「当前全局光标图像」（`NSCursor
 **M4.0 实现进度（2026-11-30）**：
 
 - 已落地：`M1ControlSessionConfig.features`（Host=支持集 / Client=请求集）；`capabilities` / `session-start` / `session-ready` 的 `features` 贯通（空集不写字段，线上与 v1 一致）；`M1FeaturesIntersect` 统一交集口径；`feature-status` 收发与委托；CLI `--features`（两端，诊断用，未知名丢弃并告警）；单测 25 项（交集纯函数、协商、越权/畸形状态）。全部 368 项单测 PASS，host-agent/client 构建通过。
-- 待做：C1/C2 多连接冒烟——`M1QuicTransport` 目前 listener 只保留单个 `acceptedConnection`，需先扩成「按 ALPN 归类的会话连接表」才能同时保持三条连接（A-15/R-2，随 M4.2 落地）。
+- 待做：C1/C2 多连接冒烟——`M1QuicTransport` 的监听侧已扩成「按 ALPN 归类的连接表」（随 M4.2 落地，C1 音频双连接已在回环自检中验证）；C2 剪贴板随 M4.3。
 
 **M4.1 实现进度（2026-11-30，位置通道已完成）**：
 
@@ -310,6 +310,15 @@ macOS 没有公开 API 从系统层取「当前全局光标图像」（`NSCursor
 - 诊断：`cursorShapesSent/Received/Rejected`、`cursorShapeCached/Evicted`、`cursorSPI`；client 打印 `形状应用`，host 打印 `光标形状 sent` 与 SPI 可用性。
 - 回环自检：真实 QUIC 上断言形状到达且 rejected=0（`Tests/stream_session_selftest.m`）。全量单测 395 项 PASS。
 - 已知限制（A-10）：SPI 不可用，Host 只能识别标准系统光标；应用自绘光标回退箭头。
+
+**M4.2 实现进度（2026-11-30，音频通道已完成）**：
+
+- 传输（A-15/R-2）：`M1QuicTransport` listener 扩为按 ALPN 归类的入站连接表（`acceptedByALPN`，上限 8 条，同 ALPN 新连接替换旧），`M1StreamNode.hostALPNs` 注册 `rdp1` + `rdp1-audio`；入站子连接 TLS ready 时**先置 Ready 再回调上层**，修复回调内立即发包被「连接未就绪」拒发（C1 音频首包）。
+- 采集：`M1CapturePipeline` 新增 SCK 音频输出（`capturesAudio`，48 kHz/2ch，排除本进程），`onAudioSample` 在采集队列回调；`M1FramePipeline` 透传。HostAgent 仅在协商出 audio 且为首屏管线时开启（避免多屏重复采系统音），样本转交当轮 `M1AudioHostChannel`。
+- 编解码：`M1AudioEncoder`/`M1AudioDecoder`（AudioToolbox）：ELD CBR 480 样本/包优先，LC 1024 降级；解码器 VBR 输入必须带 `AudioStreamPacketDescription`（缺省 `FillComplexBuffer` 返回 `!dat`），输出必须交错 float32（非交错 -50）。`M1AudioPlayer`：DefaultOutput AudioUnit + 200 ms FIFO，欠载补零。
+- 通道：`M1AudioHostChannel` 负责 `feature-status`（opening/active/failed）与 'A' 打包发送；`M1AudioClientChannel` 拨 C1（1s/2s/4s 重拨 ×3）、抖动缓冲（20–80 ms EWMA，硬上限 120 ms，迟到 50 ms 丢）、按 `codec` 变化重建解码器、`discontinuity` 清缓冲、10 ms tick 排期解码。ClientApp 增加 `--audio-delay-ms`（±200）与诊断汇总。
+- 测试：`audio_codec_selftest` 15 项（编解码往返、10 ms 节奏、包长 63–120 B、能量保持、未知 codec/超长载荷/截断拒绝）；抖动缓冲单测 23 项；`stream_session_selftest` 新增 C1 闭环（Host 编码合成正弦 → Client 收/缓冲/解码 10/10、丢包 0、目标缓冲 ~29 ms）。全量单测 410+9+23+15 项 PASS。
+- 待做：13/14/26 真机 NFR-10 玻璃到耳延迟与 A/V p50/p95 偏差打点（A-12/A-13 验证）、12 h 全特性 soak（M4.4）。
 
 排期约束：13/14 到 12-02 20:48 前不可用；WAN 测试依赖 26 可用性。
 
