@@ -2092,6 +2092,40 @@ host json: sessionMode=exclusive-keep-main c09Status=skipped-keep-main sessionRe
 
 双钟自检仍然 PASS（注入 −40ms → 判读中位数 −40ms）；`--window` 抓图与 `--ref-barcode` 保留作视觉交叉验证，不再作为数值判据。
 
+## 5.52 A-02 跨机补测前的仪器缺陷：帧头采集时刻丢失与钟差未结算（2026-11-30，Tahoe 26.5.2 host × Sequoia 15.5 client，WAN）
+
+72h soak（14×13）未结束，按 §5.51 结尾的计划改用 26（Tahoe，WAN）× 15（Sequoia）补 1080p。首轮即发现**判据本身不可信**，定位到两个真实缺陷，修复后重测。
+
+**缺陷 ①（host）：帧头 `capturedAtUs` 约 1/3 帧为 0。** 首轮 `presentP50` 311.5ms / `timeSyncSamples` 0，但两台机实测钟差 host 领先 ~2.1s——按理 host epoch 样本应全部落到直方图 −512ms 下限之外被丢弃。加 `M1_A02_DEBUG` 打印后证实：wire 上 `capturedAtUs` 与客户端收到时刻交替出现两种（epoch ~+2s 与 0）。真因在 `M1VideoEncoder`：采集时刻靠 `PTS(ms) → capturedAtUs` 字典回查，VT 输出 PTS 的时间刻度量化会让键偶尔差 1ms，回查 miss 即写 0；客户端 `M1FrameReceiver.decodeFrameData` 对 0 回退到**本机钟**，于是这部分样本测的是「客户端建 CMSampleBuffer → 上屏」（十几 ms），不是「主机显示 → 上屏」。修法：`VTCompressionSessionEncodeFrame` 的 `sourceFrameRefCon` 直接透传 `capturedAtUs`（VT 原样带回），PTS 字典保留作兜底。修复后 wire 零值 0/1397 帧。
+
+**缺陷 ②（client）：直方图不结算钟差。** `M1FrameView.presentPixelBuffer` 的 `rawMs = 本机钟 − capturedAtUs` 没有减 `clockOffsetUs`。跨机时钟不同步时，正确的 host epoch 样本一律为负、被直方图丢弃，能进直方图的只剩缺陷 ① 的兜底样本——修好 ① 之后若不修 ②，p50 反而会变成「无样本 0ms」。修法：`M1StreamSession` 在 `onPixelBuffer` 前把 host epoch 换算成本机钟（`capturedAtUs − clockOffsetUs`，仅客户端且已有 time-sync 样本时生效；`M1ControlSession` 本就只保留最小 RTT 样本）。
+
+**修复后跨机两轮（`inband-client`，1920×1080@30，WAN，26 采 3440×1440 主屏镜像、`M1_CAPTURE_RESOLUTION=best`）**：
+
+| 轮 | 收齐/解出/上屏 | p50 | p95 | 钟差 offset | time-sync 样本 | 判定 |
+|---|---|---|---|---|---|---|
+| r1（25s） | 699/699/699 | 85.5ms | 305.5ms | +2096649µs | 8 | 超 50ms |
+| r2（30s） | 838/838/833（丢 2） | 85.5ms | 427.5ms | +2097685µs | 8 | 超 50ms |
+
+两轮 offset 仅差 1ms，帧头 epoch 与「收到时刻差」自洽（反推单向传输 45–125ms），数据可复现。
+
+**结论与口径**：① A-02 跨机 inband 路径此前两个缺陷叠加，任何跨机 p50（包括此前「21.5ms PASS」「311.5ms FAIL」）都不成立，不得引用；② 修复后 1080p30 跨 WAN p50 85.5ms，**超出 50ms 目标**，但该目标按本机低延迟链路标定，跨 WAN 单向网络就占 45–125ms，二者不可直接比；跨机绝对值的剩余不确定度是 time-sync 最小 RTT 的一半（本 WAN 约 ±100ms 级），只能作数量级判据；③ 本机（15）当日负载过重（20s 仅 26 帧、样本超出直方图上限被丢弃），本机环回数未采信；④ 不替代 14×13 soak 结束后的 1080p 复测，也不外推 720p 跨机结论（未测）。
+
+
+## 5.53 F3 guardian 崩溃兜底真机验证（2026-11-30 20:5x，Tahoe 26.5.2，keep-main 档）
+
+在 26 上用产品 agent `--serve --keep-main`（客户端 15，1280×720，`--allow-fingerprint` 钉死），会话进入 STREAMING 后对 agent 发 **SIGKILL**（模拟崩溃，跳过 SIGTERM 有序收尾），验证 `P0VRunGuardian` 兜底。两轮：
+
+| 轮 | 崩溃时机 | guardian 检出 | 兜底结果 | 最终显示列表 |
+|---|---|---|---|---|
+| 1 | 会话「时长到」收尾 + 显示事务 8s 软死线进行中 | ~0.4s | `ok=true`，恢复成功于 11.7s | 2 块物理屏均在（3440×1440 + 1080×1920） |
+| 2 | 推流中（连接后 14s，STREAMING 正常出图） | ~0.4s | `ok=true`，恢复成功于 14.2s | 同上 |
+
+证据：`<snapshot>.guardian-result.json` 均为 `acted=true / ok=true / orphansDisabled=0 / activeIDs == snapshotIDs == [817925634, 2026701824]`；`/tmp/p0v-display-guardian.log` 有「父进程未正常收尾 → 兜底恢复成功」两段；恢复完成后 agent / guardian 进程都不再存在，会话虚拟屏已销毁（`a02_clock --list-screens` 只剩两块物理屏），无 WindowServer 脏态。
+
+口径：① keep-main 档只禁副屏（1080×1920），不触发 §5.49 F 的「一次禁 2 块物理屏」事故边界；② 恢复耗时含固定 0.4s 父进程判定延迟 + 8s 软死线等待（与 §5.47 的慢提交语义一致），不是挂起；③ 未覆盖独占档（26 双物理屏，禁 2 块有已知风险），也未覆盖 WindowServer 真正挂起时的兜底——两者仍按 §5.44/§5.49 的边界记录。
+
+
 ## 6. 状态汇总
 
 | 假设 | Sequoia | Tahoe | Ventura |

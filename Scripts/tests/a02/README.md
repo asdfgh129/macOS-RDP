@@ -151,3 +151,13 @@ bash Scripts/tests/a02/run.sh inband-client \
   前置检查：`ioreg -n Root -d1 | grep IOConsoleLocked`（`=No` 才对）或
   `stream_probe --preflight` 的 `locked=0`，不要只看截图。
 * 黑屏 ≠ 锁屏：机器空闲会熄屏但不锁，`caffeinate -d -u -t N` 唤醒即可。
+
+## 7. 跨机口径（2026-11-30 修订）
+
+* inband 的 `capturedAtUs` 是 **host epoch**；客户端结算前按 time-sync 钟差换算到本机钟
+  （`M1StreamSession.onPixelBuffer`，只保留最小 RTT 样本）。钟差约 2.1s 的 WAN 链路实测
+  offset 两轮仅漂 1ms，但**绝对值的剩余不确定度 ≈ 最小 RTT/2**（本 WAN ±100ms 级）。
+* 跨 WAN 时，「主机显示→客户端上屏」里网络单向就占几十至上百 ms，50ms 目标按本机链路
+  标定，跨机数只能作数量级判据；RESULTS §5.52 有 26×15 的 1080p 两轮实测。
+* 若 wire 上出现大量 `capturedAtUs=0`，先查编码器 `sourceFrameRefCon` 是否透传——那是
+  客户端解码→上屏的兜底口径，不是 A-02。

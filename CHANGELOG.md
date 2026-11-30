@@ -4,6 +4,40 @@
 
 格式约定：以日期为版本号构成版本节（`[YYYY-MM-DD]` + 里程碑简述），节内按 **Added / Changed / Fixed / Documentation** 分类，每条附短 commit hash；分类参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，Documentation 用于纯文档提交，本文件自身的维护提交不重复列入。真机结论按 OS 分离记录在 `docs/RESULTS-BY-OS.md`，决策编号见 `docs/DECISIONS.md`。
 
+## [2026-11-30] — 控制面静默判定抽纯函数补单测；A-02 跨机仪器缺陷修复
+
+### Fixed
+
+- fix: 编码器采集时刻改由 `sourceFrameRefCon` 透传，不再依赖会被 VT 量化的 PTS 字典键（约 1/3 帧 `capturedAtUs` 丢失成 0，客户端回退本机钟后 A-02 测成了客户端解码→上屏）
+- fix: 客户端 `onPixelBuffer` 前按 time-sync 钟差把 host epoch 换算成本机钟——此前直方图不结算钟差，跨机正确样本一律被当负值丢弃，p50 只剩兜底样本
+- test: `Scripts/tests/a02/` 在 15 补建 `a02_clock`/`a02_shot`，跑通 `inband-local`/`inband-client`
+- test: F3 guardian 崩溃兜底真机验证（26 keep-main，收尾窗口与推流中两次 SIGKILL 均 `ok=true`、物理屏 ~14s 内恢复、无孤儿屏与进程残留）
+
+### Added
+
+- test: `M1LivenessPolicy.h` 把 `M1StreamSession` 看门狗的建屏宽限/静默判定抽成纯函数，新增 `liveness_policy_test` 9 项断言（§5.50 D 两次误杀场景、20s 宽限边界、8000ms 阈值边界与「宽限只看最后一条消息时刻」口径），`build_tests.sh` 自动跑
+
+## [2026-11-29] — soak 介入修复：QUIC 失败连接泄漏、无限等待失败误判、建屏宽限
+
+### Added
+
+- feat: `M1_DISABLE_LIVENESS_WATCHDOG=1` 诊断开关，供长稳 soak 排除显示事务独占控制队列导致的误杀；产品默认配置仍启用看门狗（`f84d124`）
+
+### Changed
+
+- change: `analyze-soak.py` 同时扫描 `client-*.log` 统计成功/失败轮次（任一轮握手失败即 `总判定: FAIL`），默认 host 目录改为 `/tmp/veild-soak`（`befed0b`）
+
+### Fixed
+
+- fix: `M1QuicTransport` 失败/取消态未 cancel+nil `nw_connection`、`acceptedConnection` 在 `cancelled` 态未重新 arm，导致 socket 累积（旧轮峰值 2556 条）与重试被丢；`-9858` 改为带 `nw_error` domain/code/peer 的诊断，客户端握手错误不再硬编码成「15000ms」（`befed0b`）
+- fix: `--wait-ms 0`（无限等待）下接入失败被误判为「无客户端退出」，失败计数/熔断永远不触发（`3cb148b`）
+- fix: 进入 STREAMING 后的建屏/守护握手会独占控制交付队列 8–10s，控制面静默看门狗在建屏宽限期内不再判静默（`7c91c0c`）
+- fix: 建屏宽限改为按**最后一条已交付控制消息**的时刻判定，修正定时器晚到（队列延迟）导致的误判（`2fed7a9`）
+
+### Documentation
+
+- docs: soak 报告记录 `-9858`/socket 泄漏根因、介入修复与 72h 重跑，以及最终稳定轮与看门狗诊断开关（`22f7921`、`b07a1fe`）
+
 ## [2026-11-28] — A-02 主判据改为帧头显示时刻，修正参考钟冻结与 SCK 时间戳低估
 
 ### Fixed
