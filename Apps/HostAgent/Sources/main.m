@@ -144,10 +144,12 @@ static void AgentServeUsage(void) {
         "       [--spec WxH] [--fps N] [--duration-ms N] [--wait-ms N]\n"
         "       [--max-sessions N] [--display ID] [--mirror] [--keep-main]\n"
         "       [--inject record|real] [--identity PATH] [--pass PASS] [--out JSON]\n"
-        "       [--allow-fingerprint HEX]\n"
+        "       [--allow-fingerprint HEX] [--forget-pairing]\n"
         "  默认独占会话（按客户端规格建虚拟屏并禁物理屏）；--mirror 采物理主屏仅作诊断。\n"
         "  --inject 默认 record；双机真机验收改 real（需辅助功能授权）。\n"
-        "  --allow-fingerprint 钉死允许接入的客户端证书指纹（NFR-07；不给则任何客户端可接入）。\n"
+        "  --allow-fingerprint 钉死允许接入的客户端证书指纹（NFR-07；成功后写入钥匙串，\n"
+        "                     之后启动自动复用；不给且钥匙串为空则任何客户端可接入）。\n"
+        "  --forget-pairing 清除钥匙串里保存的客户端指纹并退出。\n"
         "  --max-sessions 默认 1（一个客户端一个 agent）；N>1 时每个会话结束即清理并等下一个，0=不限。\n");
 }
 
@@ -211,16 +213,27 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
     }
 
     // NFR-07：无人值守主机必须钉死允许接入的客户端指纹，否则输入注入对任何
-    // 能完成 TLS 握手的对端开放。--allow-fingerprint 缺省 nil（联调/P0 兼容）。
+    // 能完成 TLS 握手的对端开放。B4：钉死值持久化到钥匙串——首次用
+    // --allow-fingerprint 指定，STREAMING 后写入，之后启动自动复用。
+    M1KeychainPairingStore *pairingStore =
+        [M1KeychainPairingStore storeForAccount:M1PairingAccountHostPinsClient];
     NSString *pinnedFp = nil;
+    BOOL pinnedFromCLI = NO;
     if (allowFp.length > 0) {
         pinnedFp = M1NormalizeFingerprint(allowFp);
         if (pinnedFp.length == 0) {
             printf("✗ --allow-fingerprint 不是合法 SHA-256 指纹: %s\n", allowFp.UTF8String);
             return NO;
         }
+        pinnedFromCLI = YES;
     } else {
-        printf("⚠ 未钉死客户端指纹（--allow-fingerprint）：任何客户端都可接入并注入输入\n");
+        NSString *stored = [pairingStore loadFingerprint];
+        if (stored.length == 64) {
+            pinnedFp = stored;
+            printf("  [配对] 复用钥匙串中已保存的客户端指纹 %s\n", stored.UTF8String);
+        } else {
+            printf("⚠ 未钉死客户端指纹（--allow-fingerprint）：任何客户端都可接入并注入输入\n");
+        }
     }
 
     M1StreamNode *host = [M1StreamNode new];
@@ -713,6 +726,13 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
         }
         failedAttempts = 0;
         sessionsServed += 1;
+        if (pinnedFromCLI) {
+            NSString *savedFp = [pairingStore loadFingerprint];
+            if (![savedFp isEqualToString:pinnedFp]) {
+                [pairingStore saveFingerprint:pinnedFp];
+                printf("  [配对] 已保存客户端指纹到钥匙串（下次可省略 --allow-fingerprint）\n");
+            }
+        }
         printf("  [会话 %lu] STREAMING，开始推流（上限 %dms）\n",
                (unsigned long)sessionsServed, durationMs);
 
@@ -829,6 +849,15 @@ int main(int argc, const char *argv[]) {
             return P0VRunGuardian(snap, parent);
         }
 
+        if (argc >= 2 && strcmp(argv[1], "--forget-pairing") == 0) {
+            M1KeychainPairingStore *store =
+                [M1KeychainPairingStore storeForAccount:M1PairingAccountHostPinsClient];
+            BOOL had = [store loadFingerprint] != nil;
+            [store clearFingerprint];
+            printf("%s\n", had ? "已清除钥匙串中保存的客户端指纹"
+                               : "钥匙串中没有保存的客户端指纹");
+            return 0;
+        }
         if (argc >= 2 && strcmp(argv[1], "--serve") == 0) {
             return AgentRunServe(argc, argv) ? 0 : 1;
         }

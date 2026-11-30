@@ -4,6 +4,7 @@
 //
 
 #import "M1Pairing.h"
+#import <Security/Security.h>
 
 NSString * const M1PairingErrorDomain = @"M1Pairing";
 
@@ -169,4 +170,87 @@ NSString * _Nullable M1NormalizeFingerprint(NSString *raw) {
 - (NSString * _Nullable)loadFingerprint { return self.fingerprint; }
 - (void)saveFingerprint:(NSString *)fingerprint { self.fingerprint = fingerprint; }
 - (void)clearFingerprint { self.fingerprint = nil; }
+@end
+
+#pragma mark - 登录钥匙串实现
+
+NSString * const M1PairingKeychainService = @"com.veilrd.pairing";
+NSString * const M1PairingAccountClientPinsHost = @"paired-host-fingerprint";
+NSString * const M1PairingAccountHostPinsClient = @"paired-client-fingerprint";
+
+@implementation M1KeychainPairingStore
+
++ (instancetype)storeForAccount:(NSString *)account {
+    return [[self alloc] initWithService:M1PairingKeychainService account:account];
+}
+
+- (instancetype)initWithService:(NSString *)service account:(NSString *)account {
+    self = [super init];
+    if (self) {
+        _service = [service copy];
+        _account = [account copy];
+    }
+    return self;
+}
+
+- (NSMutableDictionary *)baseQuery {
+    return [@{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: self.service,
+        (__bridge id)kSecAttrAccount: self.account,
+    } mutableCopy];
+}
+
+- (NSString * _Nullable)loadFingerprint {
+    NSMutableDictionary *query = [self baseQuery];
+    query[(__bridge id)kSecReturnData] = @YES;
+    query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    if (status == errSecItemNotFound) return nil;
+    if (status != errSecSuccess || result == NULL) {
+        fprintf(stderr, "⚠ 钥匙串读取失败 service=%s account=%s status=%d\n",
+                self.service.UTF8String, self.account.UTF8String, (int)status);
+        return nil;
+    }
+    NSData *data = (__bridge_transfer NSData *)result;
+    NSString *raw = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    NSString *fp = M1NormalizeFingerprint(raw ?: @"");
+    if (!fp) {
+        fprintf(stderr, "⚠ 钥匙串里的指纹非法（长度/字符不符），按未配对处理\n");
+        return nil;
+    }
+    return fp;
+}
+
+- (void)saveFingerprint:(NSString *)fingerprint {
+    NSString *fp = M1NormalizeFingerprint(fingerprint);
+    if (!fp) {
+        fprintf(stderr, "⚠ 拒绝写入非法指纹（须 64 hex）\n");
+        return;
+    }
+    NSData *data = [fp dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *attrs = @{ (__bridge id)kSecValueData: data };
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)[self baseQuery],
+                                    (__bridge CFDictionaryRef)attrs);
+    if (status == errSecItemNotFound) {
+        NSMutableDictionary *add = [self baseQuery];
+        add[(__bridge id)kSecValueData] = data;
+        add[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlock;
+        status = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+    }
+    if (status != errSecSuccess) {
+        fprintf(stderr, "⚠ 钥匙串写入失败 service=%s account=%s status=%d\n",
+                self.service.UTF8String, self.account.UTF8String, (int)status);
+    }
+}
+
+- (void)clearFingerprint {
+    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)[self baseQuery]);
+    if (status != errSecSuccess && status != errSecItemNotFound) {
+        fprintf(stderr, "⚠ 钥匙串删除失败 service=%s account=%s status=%d\n",
+                self.service.UTF8String, self.account.UTF8String, (int)status);
+    }
+}
+
 @end

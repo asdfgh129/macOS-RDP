@@ -22,7 +22,7 @@
 | B1 | 首次配对码 | 6 位码，Host 静态比对，Client 发 `pair-request`/Host 回 `pair-confirm` | `M1ControlSession.m` | 单测 `ctl-pair-code-*` | ✅ |
 | B2 | 配对码时效与试错锁定 | TTL 5min、连续 5 次失败锁定 10min（默认值） | `M1Pairing.h:75-78` | 单测（配对状态机用例） | ✅ |
 | B3 | TOFU 指纹变更检测 | 已配对后指纹不一致 → `M1PairingErrorFingerprintChanged` | `M1Pairing.m` | 单测 `fp-change-rejected` | ✅ |
-| B4 | 持久化 | `M1PairingStore` 协议；Keychain 实现待接产品 UI | `M1Pairing.h:38-44` | — | ❌（M3 后接 UI） |
+| B4 | 持久化 | Keychain `M1KeychainPairingStore`（service `com.veilrd.pairing`，account 区分 client/host）；首次 `--fingerprint`/`--allow-fingerprint`，STREAMING 后写入，之后启动自动复用；`--forget-pairing` 清除；管理 UI 归 M4 | `M1Pairing.h:100`、`M1Pairing.m` | 单测 `keychain_store_test`（保存/跨实例读取/upsert/非法拒绝/清除幂等） | ✅（CLI 层；UI 待 M4） |
 
 ## C. 输入注入边界（最高风险面）
 

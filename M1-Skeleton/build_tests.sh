@@ -30,7 +30,8 @@ done
 "$CLANG" -fobjc-arc -fmodules -O0 -g -mmacosx-version-min=13.0 \
   -isysroot "$SDKROOT" -I src -I "$P1SRC" \
   -Wall -Wno-unused-parameter \
-  "${SOURCES[@]}" -framework Foundation -framework ApplicationServices -o ./test_skeleton
+  "${SOURCES[@]}" -framework Foundation -framework Security -framework ApplicationServices \
+  -o ./test_skeleton
 ./test_skeleton
 
 # 负向安全测试：宿主没实现 --guardian 时，守护握手必须失败（禁止无兜底禁屏）。
@@ -50,3 +51,12 @@ done
   tests/liveness_policy_test.m -framework Foundation \
   -o ./liveness_policy_test
 ./liveness_policy_test
+
+# B4：Keychain 配对持久化（临时 service，测后删除；首次运行可能弹一次钥匙串授权）。
+"$CLANG" -fobjc-arc -fmodules -O1 -g -mmacosx-version-min=13.0 \
+  -isysroot "$SDKROOT" -I ../Packages/RDPKit/Sources/Control \
+  -Wall -Wno-unused-parameter \
+  src/M1Pairing.m tests/keychain_store_test.m \
+  -framework Foundation -framework Security \
+  -o ./keychain_store_test
+./keychain_store_test

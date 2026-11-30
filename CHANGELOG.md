@@ -21,6 +21,8 @@
 
 ### Added
 
+- feat: B4 配对持久化：`M1KeychainPairingStore` 把 TOFU 指纹写入登录钥匙串；client `--fingerprint` 与 host `--allow-fingerprint` 改为首次给定、STREAMING 后自动保存，之后启动自动复用；新增 `--forget-pairing` 清除
+- test: `keychain_store_test` 覆盖保存/跨实例读取/upsert/非法值拒绝/清除幂等，`build_tests.sh` 自动跑（临时 service，测后清理）
 - test: `M1LivenessPolicy.h` 把 `M1StreamSession` 看门狗的建屏宽限/静默判定抽成纯函数，新增 `liveness_policy_test` 9 项断言（§5.50 D 两次误杀场景、20s 宽限边界、8000ms 阈值边界与「宽限只看最后一条消息时刻」口径），`build_tests.sh` 自动跑
 
 ## [2026-11-29] — soak 介入修复：QUIC 失败连接泄漏、无限等待失败误判、建屏宽限

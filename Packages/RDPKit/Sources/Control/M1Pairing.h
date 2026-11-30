@@ -3,8 +3,9 @@
 //  M1-Skeleton
 //
 //  PROTOCOL.md §2 / §6 配对认证的纯逻辑层：6 位配对码、有效期、试错锁定、
-//  TOFU 证书指纹绑定与变更检测。不碰 Keychain / 网络 / UI，便于确定性单测；
-//  持久化由调用方注入 store（生产用 Keychain 适配，测试用内存字典）。
+//  TOFU 证书指纹绑定与变更检测。逻辑层不碰网络 / UI，便于确定性单测；
+//  持久化由调用方注入 store——生产用本文件的 M1KeychainPairingStore，
+//  测试用内存字典（M1InMemoryPairingStore）。
 //
 
 #import <Foundation/Foundation.h>
@@ -85,6 +86,24 @@ NSString * _Nullable M1NormalizeFingerprint(NSString *raw);
 // 内存实现，供测试与 CLI 使用。
 @interface M1InMemoryPairingStore : NSObject <M1PairingStore>
 @property (nonatomic, copy, nullable) NSString *fingerprint;
+@end
+
+#pragma mark - 登录钥匙串实现（B4 生产持久化）
+
+extern NSString * const M1PairingKeychainService;
+extern NSString * const M1PairingAccountClientPinsHost;   // 客户端保存 host 指纹
+extern NSString * const M1PairingAccountHostPinsClient;   // host 保存已允许接入的客户端指纹
+
+// generic password 持久化 TOFU 指纹。指纹本身不是机密，放钥匙串是为了防止
+// 本地文件被替换后篡改钉死值，并让配对跨启动复用。写入前按
+// M1NormalizeFingerprint 校验，读回时再次校验，非法值一律当未配对。
+@interface M1KeychainPairingStore : NSObject <M1PairingStore>
+@property (nonatomic, copy, readonly) NSString *service;
+@property (nonatomic, copy, readonly) NSString *account;
+- (instancetype)initWithService:(NSString *)service
+                        account:(NSString *)account NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
++ (instancetype)storeForAccount:(NSString *)account;
 @end
 
 NS_ASSUME_NONNULL_END

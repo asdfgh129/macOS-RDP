@@ -268,10 +268,30 @@ func runConnect() -> Int32 {
         return out
     }
     guard let connectHost = arg("--connect"),
-          let portText = arg("--port"), let port = UInt16(portText),
-          let fingerprint = arg("--fingerprint") else {
-        print("✗ --connect 需要 --connect IP --port N --fingerprint HEX")
+          let portText = arg("--port"), let port = UInt16(portText) else {
+        print("✗ --connect 需要 --connect IP --port N [--fingerprint HEX]")
         return 1
+    }
+    // B4：主机指纹持久化。首次配对给 --fingerprint，STREAMING 后写入钥匙串；
+    // 之后可省略，靠已保存的钉死值走 TOFU。
+    let pinStore = M1KeychainPairingStore(service: M1PairingKeychainService,
+                                          account: M1PairingAccountClientPinsHost)
+    let cliFingerprint: String?
+    if let raw = arg("--fingerprint") {
+        guard let norm = M1NormalizeFingerprint(raw) else {
+            print("✗ --fingerprint 不是合法 SHA-256 指纹")
+            return 1
+        }
+        cliFingerprint = norm
+    } else {
+        cliFingerprint = nil
+    }
+    guard let fingerprint = cliFingerprint ?? pinStore.loadFingerprint() else {
+        print("✗ 没有可用的主机指纹：首次配对请带 --fingerprint HEX（成功后自动保存）")
+        return 1
+    }
+    if cliFingerprint == nil {
+        print("复用已保存的主机指纹 \(fingerprint)（--forget-pairing 清除）")
     }
     let durationMs = Int(arg("--duration-ms") ?? "5000") ?? 5000
     let waitMs = UInt32(arg("--wait-ms") ?? "15000") ?? 15000
@@ -471,6 +491,10 @@ func runConnect() -> Int32 {
         return 4
     }
     print("已 STREAMING，接收 \(durationMs) ms")
+    if let cliFp = cliFingerprint, pinStore.loadFingerprint() != cliFp {
+        pinStore.saveFingerprint(cliFp)
+        print("已保存主机指纹到钥匙串（下次可省略 --fingerprint）")
+    }
 
     let remote = client.session?.remoteDisplays ?? []
     bindSlots(remote, allowShrink: false)
@@ -703,6 +727,14 @@ func runConnect() -> Int32 {
     return 0
 }
 
+if CommandLine.arguments.contains("--forget-pairing") {
+    let store = M1KeychainPairingStore(service: M1PairingKeychainService,
+                                       account: M1PairingAccountClientPinsHost)
+    let had = store.loadFingerprint() != nil
+    store.clearFingerprint()
+    print(had ? "已清除本机保存的主机指纹" : "本机没有保存的主机指纹")
+    exit(0)
+}
 if CommandLine.arguments.contains("--selftest") {
     exit(runSelftest() ? 0 : 1)
 }
