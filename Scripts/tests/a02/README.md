@@ -161,3 +161,5 @@ bash Scripts/tests/a02/run.sh inband-client \
   标定，跨机数只能作数量级判据；RESULTS §5.52 有 26×15 的 1080p 两轮实测。
 * 若 wire 上出现大量 `capturedAtUs=0`，先查编码器 `sourceFrameRefCon` 是否透传——那是
   客户端解码→上屏的兜底口径，不是 A-02。
+* **客户端负载会污染判据**：mds 索引/主线程占用下 present 会多出 200–300ms（RESULTS
+  §5.52 720p 四轮对照）。跑数前记录客户端负载与索引状态，必要时临时暂停索引后在结论里标注。

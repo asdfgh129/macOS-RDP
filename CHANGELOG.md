@@ -13,6 +13,10 @@
 - test: `Scripts/tests/a02/` 在 15 补建 `a02_clock`/`a02_shot`，跑通 `inband-local`/`inband-client`
 - test: F3 guardian 崩溃兜底真机验证（26 keep-main，收尾窗口与推流中两次 SIGKILL 均 `ok=true`、物理屏 ~14s 内恢复、无孤儿屏与进程残留）
 
+### Documentation
+
+- docs: RESULTS §5.52 补 720p 跨 WAN 四轮（46.5/58.5ms 贴线、0 丢帧）与客户端索引负载污染对照；sntp 交叉校准证实会话内 time-sync offset 误差 ~10ms 级；a02 README 增跑数前置条件
+
 ### Added
 
 - test: `M1LivenessPolicy.h` 把 `M1StreamSession` 看门狗的建屏宽限/静默判定抽成纯函数，新增 `liveness_policy_test` 9 项断言（§5.50 D 两次误杀场景、20s 宽限边界、8000ms 阈值边界与「宽限只看最后一条消息时刻」口径），`build_tests.sh` 自动跑
