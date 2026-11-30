@@ -1,24 +1,29 @@
-# VeilRD（Veil Remote Desktop）控制协议 v1（草案）
+# VeilRD（Veil Remote Desktop）控制协议（v1 基线 / v2-draft）
 
 | 项 | 值 |
 |---|---|
-| 版本 | protocol v1 |
-| 日期 | 2026-11-16；2026-11-18 11:20 冻结；2026-11-22 帧头 v3；2026-11-23 多屏字段（v1.3）；2026-11-24 v1.4 会话内换屏 + text 输入 |
-| 状态 | **已冻结（2026-11-18 11:20），作为 M1 基线**。D-01（QUIC datagram）、D-09（采集主路径）已确认；帧通道握手/ALPN/拥塞控制在 M1 实现中按 §7 落地，不再阻塞冻结 |
+| 版本 | protocol v2-draft（M4，2026-11-30）；v1 冻结版（2026-11-18）仍是已部署基线 |
+| 日期 | 2026-11-16；2026-11-18 11:20 冻结；2026-11-22 帧头 v3；2026-11-23 多屏字段（v1.3）；2026-11-24 v1.4 会话内换屏 + text 输入；2026-11-30 v2-draft 特性协商 + 光标/音频/剪贴板子通道 |
+| 状态 | **v1 已冻结（2026-11-18 11:20），作为 M1 基线**。v2 增量（§3.3、§4.1–§4.3、§6）为 **M4 已冻结设计**（2026-11-30，D-26..D-29）；§3.3 特性协商与 `feature-status` 已随 M4.0 落地（2026-11-30），§4.1–§4.3 数据面待 M4.1–M4.3；未协商时行为与 v1 完全一致 |
 | 上位文档 | `docs/DESIGN.md` §3.2 / §4.3 / §5 |
 
 ---
 
 ## 1. 通道与端口
 
-| 通道 | 传输 | 默认端口 | 内容 |
-|---|---|---|---|
-| 控制通道 | TLS 1.3 over TCP | 47990 | 配对、信令、输入事件、心跳、关键帧请求 |
-| 帧通道 | **QUIC over UDP（unreliable datagram，D-01 已定）** | 47991/udp | 编码帧分片 |
-| 发现 | Bonjour/mDNS `_macos-rdp._tcp` | — | Host 广播：名称、协议版本范围、配对状态 |
+**v2 修正（2026-11-30，对齐实现）**：v1 表格写「控制 TLS/TCP 47990、帧 QUIC 47991」，实际自 D-14 起控制消息与视频帧共用**一条 QUIC 连接**（ALPN `rdp1`，datagram 首字节 `C`/`M` 分流），47990/TCP 从未部署。v2 以本节为准：
 
-控制通道消息：4 字节大端长度前缀 + UTF-8 JSON。帧通道二进制头见 §4。
-协议版本协商：`hello` 携带 `protoMin/protoMax`，双方取交集最大值；无交集 → `bye{reason:"PROTO_MISMATCH"}`。
+| 通道 | 传输 | 默认端口 | ALPN | 内容 |
+|---|---|---|---|---|
+| 控制 + 视频 | **QUIC datagram**（C0） | 47991/udp | `rdp1` | 控制消息（首字节 `C`）+ 编码帧（`M`）+ 光标位置（`P`，v2） |
+| 音频 | QUIC datagram（C1，v2） | 同上 | `rdp1-audio` | 音频包（首字节 `A`），100 pkt/s |
+| 剪贴板 | QUIC 可靠流（C2，v2） | 同上 | `rdp1-clip` | 文本消息（`CB` 帧），低频大块 |
+| 发现 | Bonjour/mDNS `_macos-rdp._tcp` | — | — | Host 广播：名称、协议版本范围、配对状态 |
+
+- 三条连接**全部由客户端主动拨号**到 Host 同一 UDP 端口，Host listener 按 ALPN 归类到同一会话；NAT 只需一条固定端口映射（D-25）。
+- 子连接（音频/剪贴板）只在 `features` 协商成功后建立；未协商或建立失败时行为与 v1 一致，且**不影响 C0 上的视频/输入**（D-26）。
+- 控制通道消息：4 字节大端长度前缀 + UTF-8 JSON（承载于 C0 的 `C` datagram，可靠性由 M1ControlLink 自建，见 D-14）。
+- 帧通道二进制头见 §4。协议版本协商：`hello` 携带 `protoMin/protoMax`，双方取交集最大值；无交集 → `bye{reason:"PROTO_MISMATCH"}`。
 
 ## 2. 会话状态机
 
@@ -40,10 +45,10 @@ DISCOVERED → TLS_CONNECTED → PAIRED → NEGOTIATED → DISPLAYS_READY → ST
 | `hello` | 双向 | `protoMin, protoMax, certFingerprint, role, osVersion, arch` | TLS 建立后首条；arch 必须 x86_64 |
 | `pair-request` | C→H | `code` | 仅首次配对 |
 | `pair-confirm` | H→C | `certFingerprint, hostName` | 配对成功 |
-| `capabilities` | H→C | `maxDisplays, maxResolution, hidpi, encoders[], safePoints[]` | 协商依据；safePoints 含 4096×2304@55 |
-| `session-start` | C→H | `specs:[{w,h,hidpi,refresh}], bitrateKbps, fps` | 请求建屏 |
+| `capabilities` | H→C | `maxDisplays, maxResolution, hidpi, encoders[], safePoints[]`；v2 可选 `features[], cursor, audio, clipboard` | 协商依据；safePoints 含 4096×2304@55；v2 字段见 §3.3 |
+| `session-start` | C→H | `specs:[{w,h,hidpi,refresh}], bitrateKbps, fps`；v2 可选 `features[]` | 请求建屏；v2 声明客户端启用的特性 |
 | `session-resume` | C→H | `sessionID` | 重连恢复 |
-| `session-ready` | H→C | `sessionID, displays:[{displayID,w,h}]` | 全部屏 liveness+SCK 可见后才发 |
+| `session-ready` | H→C | `sessionID, displays:[{displayID,w,h}]`；v2 可选 `features[]` | 全部屏 liveness+SCK 可见后才发；v2 字段为实际启用特性 |
 | `session-update` | C→H | `updateID, specs[]` | 动态改分辨率/屏数；Host 事务性执行，失败回滚但不结束会话 |
 | `session-update-result` | H→C | `updateID, ok, displays[]` 或 `updateID, ok:false, error{code,detail}` | 换屏结果；`ok:false` 时旧屏与会话继续可用 |
 | `session-error` | H→C | `code, detail, recoverable` | 错误码见 §5 |
@@ -51,6 +56,8 @@ DISCOVERED → TLS_CONNECTED → PAIRED → NEGOTIATED → DISPLAYS_READY → ST
 | `keyframe-request` | C→H | `displayID, reason` | 丢帧/解码失败/重连后；按屏限速 300ms |
 | `keyframe-sent` | H→C | `displayID, frameSeq` | 响应确认 |
 | `frame-nack` | C→H | `displayID, frameSeq, fragCount, indices[]` 或 `all:true` | 定向补片：缺失分片下标（≤64）或整帧重发；按屏限速 5ms |
+| `feature-status` | H→C | `feature, state:"opening/active/failed/disabled", detail` | v2：子通道运行时状态；失败只降级，不掀会话（§3.3） |
+| `cursor-shape` | H→C | `shapeID, hotspotX, hotspotY, png(base64)/builtin` | v2：光标形状（低频、可靠）；`shapeID` 为内容哈希，客户端缓存去重 |
 | `heartbeat` | 双向 | `ts` | 1s |
 | `time-sync` | C→H | `t0` | 客户端本地 epoch 微秒；仅 STREAMING 态 |
 | `time-sync-reply` | H→C | `t0, t1` | Host 收到即回：原样带回 `t0`，`t1` 为 Host 本地 epoch 微秒 |
@@ -107,6 +114,21 @@ DISCOVERED → TLS_CONNECTED → PAIRED → NEGOTIATED → DISPLAYS_READY → ST
   成功时 Host 回新的 `displays[]`；虚拟屏是重建的，`displayID` 与 `frameSeq` 都从新屏重新开始，
   Client 必须按结果重绑窗口/重组器，旧屏迟到的帧直接丢弃。
 
+### 3.3 特性协商（v2，2026-11-30，D-26）
+
+| 消息 | 字段 | 说明 |
+|---|---|---|
+| `capabilities`（H→C） | `features:["cursor","audio","clipboard"]` | Host 支持的特性集，可缺省 |
+| 同上 | `cursor:{maxRateHz, shape:"png/builtin"}` | 位置包上限与实际形状能力 |
+| 同上 | `audio:{codecs:["aac-eld"], sampleRate:48000, channels:2, bitrateKbps:128}` | 音频编解码与参数 |
+| 同上 | `clipboard:{maxBytes:8388608, formats:["text/plain"]}` | 剪贴板上限与格式白名单 |
+| `session-start`（C→H） | `features:[...]` | 客户端从交集里选择的启用项 |
+| `session-ready`（H→C） | `features:[...]` | Host 实际启用的项；可能与请求不同（资源不足时裁剪） |
+
+- **兼容规则**：任一端缺 `features` → 全部关闭，行为等同 v1；老端对未知消息/字段静默忽略（既有语义）。帧头保持 v3、控制 JSON `v` 保持 1，版本协商仍走 `hello.protoMin/protoMax`。
+- **失败语义**：音频/剪贴板子通道建连或运行失败只发 `feature-status{failed}` 并按 1s/2s/4s 退避重试，**不得**发 `session-error`、不得关闭会话；这与 FR-07 换屏失败不动会话的口径一致。
+- **门控**：所有子通道数据只在 STREAMING 态收发；非该态发送方丢弃并计数，接收方丢弃并计数（与 §3.1 输入同规则）。
+
 ## 4. 帧通道二进制头（v3：26 字节，大端）
 
 | 偏移 | 字段 | 宽度 | 说明 |
@@ -143,6 +165,52 @@ v2 及更早帧头一律按 `BadVersion` 拒绝，不做兼容回退（双端始
 
 **D-01 补充**：帧通道已定为 QUIC datagram（`nw_quic_set_stream_is_datagram`）。QUIC short header + AEAD tag 约 20–30 B，分片上限已按 **1150 B** 下调（`P1FrameMaxPayload`），为 1200 B MTU 留出头部余量；帧头 payloadLen 与分片器共用该常量，并已同步单测。
 
+### 4.1 光标位置包（v2，C0 datagram，首字节 `P`=0x50）
+
+Host 保持 `showsCursor=NO`（帧内不烧光标），另发独立位置包；100 Hz 上限、变化 ≥0.5 pt 或可见性翻转才发，最新值即真值（D-27）。
+
+| 偏移 | 字段 | 宽度 | 说明 |
+|---|---|---|---|
+| 0 | magic `'P'` | 1 | 0x50 |
+| 1 | version | 1 | 1 |
+| 2 | flags | 1 | bit0=visible，bit1=buttonDown |
+| 3 | reserved | 1 | 0 |
+| 4 | displayID | 4 | 与帧头同语义；不可见时记 0 |
+| 8 | x | 2 | 归一化 ×65535 |
+| 10 | y | 2 | 归一化 ×65535 |
+| 12 | seq | 4 | 单调递增，用于去旧/诊断 |
+| 16 | capturedAtUs | 8 | Host 采集时刻（Unix epoch 微秒，同 §4） |
+
+坐标接收方钳到 [0,1]；未知 `displayID` 丢弃并计数。形状走控制消息 `cursor-shape`（§3），全局不分屏；`shape:"builtin"` 时 `builtin` 字段给出箭头/I-beam/手/缩放等基础形状名，客户端按内置表绘制。
+
+### 4.2 音频包（v2，C1 datagram，首字节 `A`=0x41）
+
+一包一帧，100 pkt/s，AAC-ELD 48 kHz 立体声 128 kbps（10 ms/帧，约 160 B 载荷），线速率约 140 kbps（D-28）。
+
+| 偏移 | 字段 | 宽度 | 说明 |
+|---|---|---|---|
+| 0 | magic `'A'` | 1 | 0x41 |
+| 1 | version | 1 | 1 |
+| 2 | codec | 1 | 1=aac-eld，2=aac-lc（降级） |
+| 3 | flags | 1 | bit0=discontinuity（编码器重建后首包） |
+| 4 | seq | 4 | 丢包统计/诊断 |
+| 8 | tsUs | 8 | 采集时刻（Host epoch 微秒） |
+
+包长 ≤1180 B。接收端抖动缓冲 20–80 ms 自适应（硬上限 120 ms）；播放时刻 = `tsUs − clockOffsetUs + JitterTarget`，`clockOffsetUs` 来自 §3 的 `time-sync` 最小 RTT 样本。丢帧用 PLC（静音/上帧衰减）掩盖，不做 FEC（本期）。
+
+### 4.3 剪贴板流（v2，C2 QUIC 可靠流）
+
+客户端在协商出 `clipboard` 后建立 `rdp1-clip` 连接并开双向流；消息帧：
+
+| 偏移 | 字段 | 宽度 | 说明 |
+|---|---|---|---|
+| 0 | magic `CB` | 2 | 0x4342 |
+| 2 | version | 1 | 1 |
+| 3 | flags | 1 | 保留（0） |
+| 4 | payloadLen | 4 | UTF-8 载荷字节数，≤ `clipboard.maxBytes` |
+
+单条 ≤8 MiB、≤4 条/s、≤8 MiB/s；只同步 `text/plain`，命中 concealed/transient/auto-generated 类型一律不同步（D-29）。防环：本地记录最近 8 条内容哈希，收到远端内容写板后自身轮询看到同哈希跳过；双向冲突 last-writer-wins。
+
 ## 5. 错误码（session-error.code）
 
 | code | 含义 | recoverable |
@@ -157,13 +225,17 @@ v2 及更早帧头一律按 `BadVersion` 拒绝，不做兼容回退（双端始
 
 ## 6. 安全要求
 
-- 控制通道强制 TLS 1.3；帧通道由 **QUIC 的 TLS 1.3** 提供加密与身份校验（D-01 已定，不再自研 AES-GCM）。
+- 控制通道强制 TLS 1.3；帧通道由 **QUIC 的 TLS 1.3** 提供加密与身份校验（D-01 已定，不再自研 AES-GCM）。v2 的音频/剪贴板子连接同样走 QUIC TLS 1.3，使用同一身份与指纹钉死口径。
 - 未配对指纹的连接在 `hello` 后即断；配对码 5 分钟有效、试错 5 次锁定 10 分钟。
 - 输入注入仅接受 STREAMING 态会话；`bye`/断线后立即清空修饰键状态。
+- v2 子通道（D-26）：只在已钉死指纹 + STREAMING + 特性协商成功的会话内接受；任一子通道失败只降级、不断会话。
+- `cursor-shape`：PNG ≤128×128、≤64 KB，热点必须在图内，解码失败即丢弃（防畸形图/超大图 DoS）；位置包坐标钳到 [0,1]、未知 `displayID` 丢弃。
+- 音频：单包 ≤1180 B、`codec` 白名单、抖动缓冲硬上限 120 ms。
+- 剪贴板：concealed/transient/auto-generated 类型一律不同步；单条 ≤8 MiB、限速 4 条/s；内容不落盘。
 
 ## 7. 待决与变更
 
-- D-01 已决（2026-11-17，QUIC datagram）；**v1 已冻结（2026-11-18 11:20）**。帧通道实现细则（ALPN `macos-rdp-v1`、idle timeout 30s、max UDP payload 1200B、分片上限 1150B）见 D-01 与 §4，由 M1 按此实现，不再作为冻结前置；拥塞控制使用 Network.framework 默认策略，P2 双机实测后再评估调优。
-- 光标通道（FR-10, P2）预留 `type:"cursor"`，本期不实现。
+- D-01 已决（2026-11-17，QUIC datagram）；**v1 已冻结（2026-11-18 11:20）**。帧通道实现细则（ALPN `rdp1`；v2 另注册 `rdp1-audio`/`rdp1-clip`；idle timeout 30s、max UDP payload 1200B、分片上限 1150B）见 D-01 与 §4，由 M1 按此实现，不再作为冻结前置；拥塞控制使用 Network.framework 默认策略，P2 双机实测后再评估调优。
+- 光标通道（FR-10）：v1 预留的 `type:"cursor"` 在 v2 落地为「位置包 §4.1 + 形状消息 `cursor-shape`」，设计见 D-27 / `docs/M4-DESIGN.md` §4。
 - 多屏（M2）只扩展既有消息字段（`displayID` 贯通关键帧/补片、`frameSeq` 按屏独立），不改帧头格式与 `v` 版本号；`specs` 上限 8 屏，超出由 Host 明确拒绝。
-- 变更记录：v1.4 2026-11-24 **§3 新增 `session-update-result`、§3.1 新增 `text` 输入与逐键 `flagsChanged` 语义、§3.2 补 `session-update` 事务规则**（FR-06/FR-07，JSON `v` 仍为 1）；v1.3 2026-11-23 **§3 新增 `frame-nack` 与 §3.2 多屏路由**（per-display 序号/限流、`displayID=0` 兼容语义、8 屏上限）；v1.2-draft 2026-11-22 **帧头 v3（26B，内嵌 `capturedAtUs`）+ 控制通道 `time-sync`/`time-sync-reply`**，为 A-02 提供 capture→render 打点（JSON `v` 不变）；v1.1-draft 2026-11-18 **§3.1 明确 `displayID` 位置（两处都带）+ 只在 STREAMING 态收发**，实现见 D-17；v1-draft 2026-11-16 首次起草；2026-11-17 按 D-01 更新 §1/§4/§6/§7（帧通道 = QUIC datagram）；2026-11-18 分片上限由 1200 下调为 1150 B，并补齐 §3.1 输入编解码与 §2 状态机的单测实现；2026-11-18 11:20 **冻结为 v1**（评审通过，M1 基线），QUIC 实现细则以 D-01 为准，双机端到端实测转入 P2 验收。
+- 变更记录：v2-draft 2026-11-30 **§1 对齐实现（三连接/ALPN 注册表）+ §3 增 `feature-status`/`cursor-shape` + §3.3 特性协商 + §4.1 光标包/§4.2 音频包/§4.3 剪贴板流 + §6 安全增项**（D-26..D-29，`docs/M4-DESIGN.md`）；v1.4 2026-11-24 **§3 新增 `session-update-result`、§3.1 新增 `text` 输入与逐键 `flagsChanged` 语义、§3.2 补 `session-update` 事务规则**（FR-06/FR-07，JSON `v` 仍为 1）；v1.3 2026-11-23 **§3 新增 `frame-nack` 与 §3.2 多屏路由**（per-display 序号/限流、`displayID=0` 兼容语义、8 屏上限）；v1.2-draft 2026-11-22 **帧头 v3（26B，内嵌 `capturedAtUs`）+ 控制通道 `time-sync`/`time-sync-reply`**，为 A-02 提供 capture→render 打点（JSON `v` 不变）；v1.1-draft 2026-11-18 **§3.1 明确 `displayID` 位置（两处都带）+ 只在 STREAMING 态收发**，实现见 D-17；v1-draft 2026-11-16 首次起草；2026-11-17 按 D-01 更新 §1/§4/§6/§7（帧通道 = QUIC datagram）；2026-11-18 分片上限由 1200 下调为 1150 B，并补齐 §3.1 输入编解码与 §2 状态机的单测实现；2026-11-18 11:20 **冻结为 v1**（评审通过，M1 基线），QUIC 实现细则以 D-01 为准，双机端到端实测转入 P2 验收。

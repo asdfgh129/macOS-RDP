@@ -8,7 +8,7 @@
 2. `DESIGN.md` v1.5：需求、约束（C-01…C-09）、架构、帧管线、里程碑
    - §1.2.1：VNC / RFB 与 RDP 的管线差别（为什么不是镜像）
    - §2.4.1：13–26 双角色构建与采集后端门控
-3. `DECISIONS.md`：决策编号 D-01…D-21，含已作废项与理由
+3. `DECISIONS.md`：决策编号 D-01…D-30，含已作废项与理由
    - D-04 独占式会话 / D-08 远程登录 / D-12 禁屏兜底硬约束
    - D-17 客户端上屏与输入回传 / D-18 项目命名 / D-19 源码分层 / D-20 产品入口与静态库 / D-21 共享流会话节点层
 4. `PROTOCOL.md` v1（冻结）：通道、状态机、控制消息、帧头 v3、错误码
@@ -22,8 +22,9 @@
    - 含 TCC 重授权、无信号处理器导致的中断风险、显示恢复步骤
 3. `P2-CHECKLIST.md`：探针路径的双机验收清单
 4. `P2-NEXT-PLAN.md` / `P2-TONIGHT-RUNBOOK.md`：探针路径的夜间执行计划与 runbook
-5. `SSH-SETUP.md`：测试机 SSH / 端口映射
-6. `SECURITY-CHECKLIST.md`：NFR-07 渗透自查清单（A–F 28 项，含发布前执行步骤）；M3 无人值守/soak 见 `Scripts/host-deploy/`、`Scripts/soak/`
+5. `M4-DESIGN.md`：M4 设计（2026-11-30 冻结）——光标独立通道、音频、剪贴板、配对管理；协议 v2 增量与 NFR-09..13
+6. `SSH-SETUP.md`：测试机 SSH / 端口映射
+7. `SECURITY-CHECKLIST.md`：NFR-07 渗透自查清单（A–F 28 项，含发布前执行步骤）；M3 无人值守/soak 见 `Scripts/host-deploy/`、`Scripts/soak/`
 
 ## 3. 工程骨架
 

@@ -78,6 +78,9 @@ double M1StreamNowMs(void);
 @property (nonatomic, copy, nullable) void (^onAttemptFailed)(void);
 // Client：session-start 请求的规格；nil = 1920x1080
 @property (nonatomic, copy, nullable) NSArray<NSDictionary *> *requestedSpecs;
+// 特性协商（M4.0）：Host = 支持集，Client = 请求集；缺省空数组 = 全关（v1 行为）。
+// 取值见 M1ControlSession.h 的 M1FeatureCursor/M1FeatureAudio/M1FeatureClipboard。
+@property (nonatomic, copy, nullable) NSArray<NSString *> *features;
 // Client：session-update 结果（控制交付队列上调用；ok=NO 时会话仍可用）
 @property (nonatomic, copy, nullable) void (^onSessionUpdateResult)(int64_t updateID, BOOL ok,
                                                                NSArray<NSDictionary *> *displays,

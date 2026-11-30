@@ -1100,6 +1100,88 @@ M1-A 打通了跨进程推流，但客户端只会把解码帧写成 PNG——�
 
 ---
 
+## D-26 M4 连接模型与特性协商：三连接、客户端拨号、失败只降级（2026-11-30）
+
+**背景**：M4 要加光标、音频、剪贴板三条数据面。现有 C0（ALPN `rdp1`）以首字节分流控制/视频，控制消息可靠性由 D-14 自建。若全部塞进 C0，音频会与视频共享拥塞控制、剪贴板大块数据会挤占 datagram 自建重传；若各开独立 UDP 端口，NAT 映射成本上升（D-25 只承诺一条映射）。
+
+**决定**：
+
+1. **三连接模型**：C0 = 控制+视频+光标位置（复用）；C1 = 音频（ALPN `rdp1-audio`，datagram）；C2 = 剪贴板（ALPN `rdp1-clip`，可靠流）。三者同 Host UDP 端口，listener 按 ALPN 归类同一会话；**全部由客户端主动拨**，NAT 仍一条映射。
+2. **特性协商增量**：`capabilities.features[]` + `cursor/audio/clipboard` 参数；`session-start.features[]` 选择；`session-ready.features[]` 确认。任一端缺字段 → 全关，行为等同 v1；JSON `v` 仍 1、帧头仍 v3。
+3. **失败语义**：子通道建连/运行失败只发 `feature-status` 并按 1s/2s/4s 退避重试，**不发 `session-error`、不关会话**，与 FR-07 口径一致；所有子通道数据仅 STREAMING 态收发。
+4. **Q-09 一并决定**：光标位置包（`P`）复用 C0 不做独立连接；协议预留 ALPN `rdp1-ptr` 作为实测恶化后的拆出入口。
+5. **NFR**：采纳 NFR-09（光标 p95 ≤1 视频帧）、NFR-10/10b（音频 ≤150ms、A/V p95 ≤±60ms）、NFR-11（剪贴板 64KB ≤300ms LAN）、NFR-12（CPU 增量 ≤+5%）、NFR-13（全特性 12h soak），写入 DESIGN §2.3。
+
+**理由**：音频/视频共享 CC 会互相推高丢包；剪贴板需要 QUIC 流控/重传；光标包只有 ~20 kbps 且丢容忍，复用省一次握手。客户端拨号保证 NAT 只需一条映射，与 D-25 一致。
+
+**影响**：PROTOCOL §1/§3.3/§4.1–4.3 已更新；HostAgent listener 需支持多连接 + ALPN 归类（风险 A-15/R-2），M4.0 先做双连接冒烟。
+
+---
+
+## D-27 光标独立通道：位置复用 C0 + 客户端叠加，形状先内置表（2026-11-30，关闭 Q-02/Q-05）
+
+**背景**：光标若烧进视频帧（`showsCursor=YES`），运动模糊且延迟一个帧周期（15–30 fps），是 FR-10 的直接动机。macOS 无公开 API 从系统层取全局光标位图。
+
+**决定**：
+
+1. Host 保持 `showsCursor=NO`；100 Hz、变化 ≥0.5 pt 才发 24 B 位置包（`P`，§4.1），按屏 `displayID`。
+2. 客户端在 `M1FrameView` 上加独立 `CALayer` 光标层，**不经 VT 解码/帧队列**；指针在窗口内且 250 ms 内有更新时隐藏系统指针并绘制远程光标，否则恢复。
+3. **Q-05**：形状先做内置表（arrow/ibeam/hand/resize…），私有 SPI（cursor seed/位图）作为试验性 M4.1b；SPI 不可用（Tahoe 26）则停在内置表，不阻塞验收。`cursor-shape` 只发内容哈希 + PNG（≤128×128、≤64 KB）。
+4. 双光标分叉（App warp/脚本移指针）：显示以 Host `P` 为准，输入仍以客户端指针为准，不闭环校正。
+
+**理由**：位置通道已解决拖影/帧率耦合，形状属增强；私有 SPI 有 C-04 风险，必须可降级。
+
+**影响**：PROTOCOL §3/§4.1 已更新；验收 NFR-09；`showsCursor` 不得被打开（防回归）。
+
+---
+
+## D-28 音频：AAC-ELD + 独立连接 + PLC 兜底（2026-11-30，关闭 Q-07）
+
+**背景**：FR-11 要求音频下行且低延迟。SCK `capturesAudio` 钩子已存在（`M1CapturePipeline.h:29-30`），缺编码与传输。
+
+**决定**：
+
+1. **AAC-ELD**（`kAudioFormatMPEG4AAC_ELD`，480 样本/10 ms，48 kHz 立体声 128 kbps），一包一帧走 C1；编码不支持时降 AAC-LC，再降「仅告警不开音频」。
+2. 抖动缓冲 20–80 ms 自适应（上限 120 ms）；播放时刻用 `time-sync` 的 `clockOffsetUs`（最小 RTT 样本）换算；A/V 用同一 `capturedAtUs` 时基，另给 `audioDelayMs` 手调。
+3. 本期**不做 FEC**，丢帧 PLC（静音/上帧衰减）；不做麦克风上行。
+4. 权限沿用「屏幕录制」TCC，受 GUI 会话约束；失败上报 `feature-status`。
+
+**理由**：ELD 是系统框架内最低延迟的 AAC 轮廓（10 ms 帧），无第三方依赖；Opus 需外部库，与系统框架优先不符。FEC 在 WAN 0.5–2% 丢包下先看 PLC 效果再决定。
+
+**影响**：PROTOCOL §4.2；NFR-10/10b；Tahoe/Sequoia 的 ELD/CBR 可用性列为 A-12。
+
+---
+
+## D-29 剪贴板：可靠流 + 文本双向 + concealed 排除（2026-11-30，关闭 Q-08）
+
+**背景**：剪贴板是低频大块、必须可靠有序的数据；公网暴露下的密码管理器内容不能外流。
+
+**决定**：
+
+1. C2（ALPN `rdp1-clip`）QUIC 双向可靠流；`CB` 帧，单条 ≤8 MiB，≤4 条/s、≤8 MiB/s。
+2. 只同步 `NSPasteboardTypeString`；命中 concealed/transient/auto-generated 或密码管理器标记一律不同步（只计数）。
+3. **默认双向开启**，可 `--no-clipboard` 关闭；防环用最近 8 条内容哈希，冲突 last-writer-wins。
+4. M4 不传图片/HTML/文件；不落盘。macOS 15+ 后台读剪贴板若被系统限制，降级为客户端→主机单向并在 RESULTS 记录（A-11）。
+
+**理由**：QUIC 流承担可靠性/流控最省事；concealed 过滤是密码管理器生态的既有约定；先窄后宽控制安全面。
+
+**影响**：PROTOCOL §4.3；SECURITY-CHECKLIST G 组；NFR-11。
+
+---
+
+## D-30 B4b 配对管理 UI 移出 M4（2026-11-30，关闭 Q-06）
+
+**背景**：B4a 已把 TOFU 指纹持久化到 Keychain（CLI 全覆盖）。B4b 原计划做管理 UI，但 Client 目前是可执行文件（无 `.app`/Info.plist/签名），做列表/遗忘按钮需先引入 app bundle 与设置窗，估 1.5–2 人日，挤占 FR-10/11。
+
+**决定**：
+
+1. M4 **不做 UI**；B4b 交付为 CLI `--pairing-status`（打印指纹摘要与写入时间），`--forget-pairing` 已有。
+2. 配对管理 UI、app 打包与签名归 **M5 产品化**；M4 的 SECURITY-CHECKLIST B4 行维持「CLI 层 ✅，UI 待 M5」。
+
+**影响**：M4 排期收回 1.5–2 人日；DESIGN M4 行已注明；后续 UI 需按「新增 app target」重新评审。
+
+---
+
 ## 附：协议实现进度（2026-11-17）
 
 | 模块 | 状态 | 测试 |

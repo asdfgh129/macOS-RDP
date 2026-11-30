@@ -360,6 +360,7 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
     cfg.bitrateKbps = self.bitrateKbps;
     cfg.specs = self.requestedSpecs ?: @[ @{ @"w": @1920, @"h": @1080,
                                              @"hidpi": @NO, @"refresh": @60 } ];
+    cfg.features = self.features ?: @[];
     cfg.heartbeatIntervalMs = 1000;
     self.session = [[M1ControlSession alloc] initWithChannel:self.channel config:cfg];
     self.session.delegate = self;

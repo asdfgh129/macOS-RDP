@@ -303,6 +303,16 @@ func runConnect() -> Int32 {
     let outdir = arg("--outdir") ?? ""
     let outPath = arg("--out")
 
+    // M4.0：请求启用的特性（诊断用；数据面尚未实现，仅验证协商与降级）。
+    let knownFeatures: Set<String> = [M1FeatureCursor, M1FeatureAudio, M1FeatureClipboard]
+    let featureArgs = (arg("--features") ?? "")
+        .split(whereSeparator: { $0 == "," || $0 == " " }).map(String.init)
+    let requestedFeatures = featureArgs.filter { knownFeatures.contains($0) }
+    let unknownFeatures = featureArgs.filter { !knownFeatures.contains($0) }
+    if !unknownFeatures.isEmpty {
+        print("⚠ 忽略未知特性：\(unknownFeatures.joined(separator: ", "))")
+    }
+
     // 多屏：--spec 可重复（也接受逗号分隔），每块屏一个窗口。
     let specs: [(Int, Int)] = argValues("--spec")
         .flatMap { $0.split(separator: ",").map(String.init) }
@@ -453,6 +463,7 @@ func runConnect() -> Int32 {
     client.expectedFingerprint = fingerprint
     client.outdir = outdir
     client.saveFrames = UInt(saveFrames)
+    client.features = requestedFeatures
     if !specs.isEmpty {
         client.requestedSpecs = specs.map {
             ["w": $0.0, "h": $0.1, "hidpi": false, "refresh": 60] as [AnyHashable: Any]
@@ -491,6 +502,8 @@ func runConnect() -> Int32 {
         return 4
     }
     print("已 STREAMING，接收 \(durationMs) ms")
+    let enabledFeatures = client.session?.enabledFeatures ?? []
+    print("特性：\(enabledFeatures.isEmpty ? "未启用" : enabledFeatures.joined(separator: ", "))")
     if let cliFp = cliFingerprint, pinStore.loadFingerprint() != cliFp {
         pinStore.saveFingerprint(cliFp)
         print("已保存主机指纹到钥匙串（下次可省略 --fingerprint）")

@@ -1023,6 +1023,7 @@ static void TestControlChannel(void) {
 @property (nonatomic, strong, nullable) NSArray<NSDictionary *> *lastUpdateSpecs;
 @property (nonatomic) NSUInteger appliedUpdates;
 @property (nonatomic) BOOL failUpdate;
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *featureStatuses;
 @end
 
 @implementation M1TestSessionWatcher
@@ -1031,8 +1032,16 @@ static void TestControlChannel(void) {
         _inputs = [NSMutableArray array];
         _fragmentRequests = [NSMutableArray array];
         _updateResults = [NSMutableArray array];
+        _featureStatuses = [NSMutableArray array];
     }
     return self;
+}
+- (void)controlSession:(M1ControlSession *)session
+    didReceiveFeatureStatus:(NSString *)feature
+                      state:(NSString *)state
+                     detail:(NSString *)detail {
+    [_featureStatuses addObject:@{ @"feature": feature, @"state": state,
+                                   @"detail": detail ?: @"" }];
 }
 - (NSArray<NSDictionary *> *)controlSession:(M1ControlSession *)session
                      applySessionUpdateSpecs:(NSArray<NSDictionary *> *)specs
@@ -1104,9 +1113,12 @@ static NSError *ErrOf(id v) {
 
 // 建一对真实会话（帧通道不参与，只跑控制流），返回观测结果。
 // 显式给两端的本地指纹，才能构造「指纹不符」这类负向场景。
-static NSDictionary *RunPairFull(NSString *clientCode, NSString *hostCode,
-                                 NSString *clientLocal, NSString *clientExpect,
-                                 NSString *hostLocal, NSString *hostExpect) {
+// clientFeatures/hostFeatures 走 M4.0 特性协商；nil 等价空数组（v1 行为）。
+static NSDictionary *RunPairFullFeatures(NSString *clientCode, NSString *hostCode,
+                                         NSString *clientLocal, NSString *clientExpect,
+                                         NSString *hostLocal, NSString *hostExpect,
+                                         NSArray<NSString *> *clientFeatures,
+                                         NSArray<NSString *> *hostFeatures) {
     M1MemoryMessageSink *c2h = [M1MemoryMessageSink new];
     M1MemoryMessageSink *h2c = [M1MemoryMessageSink new];
     M1ControlChannel *cCh = [[M1ControlChannel alloc] initWithSink:c2h];
@@ -1121,6 +1133,7 @@ static NSDictionary *RunPairFull(NSString *clientCode, NSString *hostCode,
     cc.expectedPeerFingerprint = clientExpect;
     cc.pairingCode = clientCode;
     cc.heartbeatIntervalMs = 0;
+    cc.features = clientFeatures ?: @[];
     cc.specs = @[ @{ @"w": @1920, @"h": @1080, @"hidpi": @NO, @"refresh": @60 } ];
 
     M1ControlSessionConfig *hc = [M1ControlSessionConfig new];
@@ -1129,6 +1142,7 @@ static NSDictionary *RunPairFull(NSString *clientCode, NSString *hostCode,
     hc.expectedPeerFingerprint = hostExpect;
     hc.pairingCode = hostCode;
     hc.heartbeatIntervalMs = 0;
+    hc.features = hostFeatures ?: @[];
 
     M1ControlSession *client = [[M1ControlSession alloc] initWithChannel:cCh config:cc];
     M1ControlSession *host = [[M1ControlSession alloc] initWithChannel:hCh config:hc];
@@ -1147,6 +1161,13 @@ static NSDictionary *RunPairFull(NSString *clientCode, NSString *hostCode,
               @"pending": pending,
               @"clientError": cw.error ?: (id)[NSNull null],
               @"hostError": hw.error ?: (id)[NSNull null] };
+}
+
+static NSDictionary *RunPairFull(NSString *clientCode, NSString *hostCode,
+                                 NSString *clientLocal, NSString *clientExpect,
+                                 NSString *hostLocal, NSString *hostExpect) {
+    return RunPairFullFeatures(clientCode, hostCode, clientLocal, clientExpect,
+                               hostLocal, hostExpect, nil, nil);
 }
 
 // 常规场景：本地指纹取「对端期望值」，两端自然对得上。
@@ -1208,6 +1229,92 @@ static void TestControlSessionPairingCode(void) {
     OK(hpErr != nil && hpErr.code == M1ControlSessionErrorFingerprint,
        "ctl-host-pins-client-fingerprint");
     OK(![(M1ControlSession *)hostPin[@"host"] reachedStreaming], "ctl-host-pin-not-streaming");
+}
+
+#pragma mark - 控制会话（M4.0 特性协商）
+
+static void TestFeatureNegotiation(void) {
+    printf("=== feature negotiation (M4.0) ===\n");
+
+    // 交集纯函数：保序、去重、过滤未知/非字符串
+    OK([M1FeaturesIntersect(@[@"cursor", @"audio"], @[@"audio", @"clipboard"])
+        isEqualToArray:@[@"audio"]], "feat-intersect");
+    OK([M1FeaturesIntersect(@[@"audio", @"audio"], @[@"audio"])
+        isEqualToArray:@[@"audio"]], "feat-dedupe");
+    OK([M1FeaturesIntersect(@[@"bogus", @"audio"], @[@"audio"])
+        isEqualToArray:@[@"audio"]], "feat-unknown-dropped");
+    OK(M1FeaturesIntersect(@[@"cursor"], @[@"audio"]).count == 0, "feat-disjoint");
+    OK(M1FeaturesIntersect(nil, @[@"audio"]).count == 0, "feat-nil-request");
+    OK(M1FeaturesIntersect(@[@"audio"], @"audio").count == 0, "feat-nonarray-support");
+    OK([M1FeaturesIntersect(@[@1, @"audio"], @[@"audio"])
+        isEqualToArray:@[@"audio"]], "feat-nonstring-dropped");
+
+    // 客户端 {cursor,audio} ∩ Host {audio,clipboard} = {audio}
+    NSDictionary *r = RunPairFullFeatures(nil, nil, FP(@"cd"), FP(@"ab"),
+                                          FP(@"ab"), FP(@"cd"),
+                                          @[M1FeatureCursor, M1FeatureAudio],
+                                          @[M1FeatureAudio, M1FeatureClipboard]);
+    M1ControlSession *client = r[@"client"];
+    M1ControlSession *host = r[@"host"];
+    OK(client.reachedStreaming && host.reachedStreaming, "feat-streaming");
+    OK([client.enabledFeatures isEqualToArray:@[M1FeatureAudio]], "feat-client-enabled");
+    OK([host.enabledFeatures isEqualToArray:@[M1FeatureAudio]], "feat-host-enabled");
+    OK([client.enabledFeatures isEqualToArray:host.enabledFeatures], "feat-both-agree");
+    NSArray *hostCaps = client.remoteCapabilities[@"features"];
+    OK([hostCaps isEqualToArray:(@[M1FeatureAudio, M1FeatureClipboard])],
+       "feat-capabilities-advertised");
+
+    // 未配置 = 全关，且 capabilities 不带 features 字段（v1 线上兼容）
+    NSDictionary *off = RunPair(nil, nil, FP(@"ab"), FP(@"cd"));
+    OK([(M1ControlSession *)off[@"client"] enabledFeatures].count == 0, "feat-default-off-client");
+    OK([(M1ControlSession *)off[@"host"] enabledFeatures].count == 0, "feat-default-off-host");
+    OK(((M1ControlSession *)off[@"client"]).remoteCapabilities[@"features"] == nil,
+       "feat-default-omits-field");
+
+    // 客户端请求、Host 不支持 → 全关
+    NSDictionary *unsupported = RunPairFullFeatures(nil, nil, FP(@"cd"), FP(@"ab"),
+                                                    FP(@"ab"), FP(@"cd"),
+                                                    @[M1FeatureCursor], @[]);
+    OK([(M1ControlSession *)unsupported[@"client"] enabledFeatures].count == 0,
+       "feat-unsupported-off");
+
+    // feature-status：Host → Client 有效上报
+    NSDictionary *fs = RunPairFullFeatures(nil, nil, FP(@"cd"), FP(@"ab"),
+                                           FP(@"ab"), FP(@"cd"),
+                                           @[M1FeatureAudio], @[M1FeatureAudio]);
+    M1ControlSession *fsClient = fs[@"client"];
+    M1ControlSession *fsHost = fs[@"host"];
+    M1TestSessionWatcher *fsWatcher = fs[@"clientWatcher"];
+    OK([fsHost sendFeatureStatus:M1FeatureAudio state:@"active" detail:@"started"],
+       "feat-status-send");
+    Pump(fs[@"pending"]);
+    OK([fsClient.lastFeatureStatus[@"state"] isEqualToString:@"active"], "feat-status-received");
+    OK([fsClient.lastFeatureStatus[@"detail"] isEqualToString:@"started"], "feat-status-detail");
+    OK(fsWatcher.featureStatuses.count == 1, "feat-status-delegate");
+
+    // 未启用特性 / 非法状态 / Client 角色发 → 拒绝
+    OK(![fsHost sendFeatureStatus:M1FeatureCursor state:@"active" detail:nil],
+       "feat-status-not-enabled-rejected");
+    OK(![fsHost sendFeatureStatus:M1FeatureAudio state:@"bogus" detail:nil],
+       "feat-status-bad-state-rejected");
+    OK(![fsClient sendFeatureStatus:M1FeatureAudio state:@"active" detail:nil],
+       "feat-status-client-role-rejected");
+
+    // 对端越权上报未启用特性：忽略，不掀会话
+    M1ControlChannel *fsHostCh = fs[@"hostChannel"];
+    [fsHostCh sendMessage:@{ @"type": @"feature-status", @"feature": M1FeatureCursor,
+                             @"state": @"active" } error:NULL];
+    Pump(fs[@"pending"]);
+    OK(fsWatcher.featureStatuses.count == 1 && fsWatcher.error == nil,
+       "feat-status-unsolicited-ignored");
+
+    // 畸形状态：按协议错误处理（不关会话，但记录首因）
+    [fsHostCh sendMessage:@{ @"type": @"feature-status", @"feature": M1FeatureAudio,
+                             @"state": @"bogus" } error:NULL];
+    Pump(fs[@"pending"]);
+    NSError *badErr = fsWatcher.error;
+    OK(badErr != nil && badErr.code == M1ControlSessionErrorProtocol,
+       "feat-status-malformed-reports-protocol");
 }
 
 #pragma mark - 控制会话（输入通路）
@@ -1606,6 +1713,7 @@ int main(void) {
         TestControlChannel();
         TestControlSessionOverPipe();
         TestControlSessionPairingCode();
+        TestFeatureNegotiation();
         TestControlSessionInput();
         TestControlSessionKeyframe();
         TestControlSessionTimeSync();

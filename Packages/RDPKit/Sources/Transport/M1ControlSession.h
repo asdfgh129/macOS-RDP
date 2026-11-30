@@ -45,9 +45,25 @@ typedef NS_ENUM(NSInteger, M1ControlRole) {
     M1ControlRoleHost = 1,
 };
 
+#pragma mark - 特性协商（PROTOCOL §3.3，M4.0 骨架）
+
+// features 数组里的已注册取值；对端出现未注册字符串时按未知特性处理（不启用、不报错），
+// 便于单侧先升级。
+extern NSString * const M1FeatureCursor;      // "cursor"    光标独立通道（FR-10）
+extern NSString * const M1FeatureAudio;       // "audio"     系统音频下行（FR-11）
+extern NSString * const M1FeatureClipboard;   // "clipboard" 文本剪贴板（FR-11）
+
+// requested ∩ supported：保留 requested 顺序、去重、忽略非字符串与未知/不支持项。
+// 任一侧为 nil/非数组时返回空数组。Host/Client 共用同一实现，避免两侧口径漂移。
+FOUNDATION_EXPORT NSArray<NSString *> *M1FeaturesIntersect(NSArray * _Nullable requested,
+                                                           NSArray * _Nullable supported);
+
 @interface M1ControlSessionConfig : NSObject
 @property (nonatomic, assign) M1ControlRole role;
 @property (nonatomic, copy) NSString *hostName;
+// 本端特性集：Client 语义 = 希望启用的特性；Host 语义 = 支持的特性。
+// 默认空数组 = 全关，线上载荷不带 features 字段，行为与 v1 完全一致。
+@property (nonatomic, copy) NSArray<NSString *> *features;
 // 本方证书指纹（hello 上报，便于对端做 TOFU 记录）。
 @property (nonatomic, copy, nullable) NSString *localFingerprint;
 // 对端钉死指纹；给出即走 TOFU 已配对路径。
@@ -120,6 +136,14 @@ typedef NS_ENUM(NSInteger, M1ControlRole) {
                      ok:(BOOL)ok
                displays:(NSArray<NSDictionary *> *)displays
             errorDetail:(nullable NSString *)detail;
+
+// Client 侧：Host 上报子通道运行时状态（PROTOCOL §3.3 feature-status）。
+//   state ∈ opening/active/failed/disabled；畸形消息按协议错误处理（failWith）。
+//   失败只意味着该特性降级，调用方不应因此关闭会话。
+- (void)controlSession:(M1ControlSession *)session
+    didReceiveFeatureStatus:(NSString *)feature
+                      state:(NSString *)state
+                     detail:(nullable NSString *)detail;
 @end
 
 @interface M1ControlSession : NSObject <M1ControlChannelDelegate>
@@ -149,6 +173,21 @@ typedef NS_ENUM(NSInteger, M1ControlRole) {
 @property (nonatomic, readonly, nullable) NSString *sessionID;
 @property (nonatomic, readonly) NSArray<NSDictionary *> *remoteDisplays;
 @property (nonatomic, readonly, nullable) NSError *lastError;
+// 本会话实际启用的特性（已过交集与 Host 确认）。
+//   Client：capabilities 交集 → session-start 申报 → session-ready 最终确认；
+//   Host：session-start 请求 ∩ 本端支持。
+// 空数组 = 全部关闭（v1 行为）。
+@property (nonatomic, readonly) NSArray<NSString *> *enabledFeatures;
+// 最近一条 feature-status（feature/state/detail），诊断用；未收到为 nil。
+@property (nonatomic, readonly, nullable) NSDictionary *lastFeatureStatus;
+
+#pragma mark - 特性状态（PROTOCOL §3.3）
+
+// Host：上报子通道状态。仅 Host、且该特性已协商启用时可发；state 非法或未启用返回 NO。
+// 失败只降级：本方法不触发 session-error，也不关闭会话（D-26）。
+- (BOOL)sendFeatureStatus:(NSString *)feature
+                    state:(NSString *)state
+                   detail:(nullable NSString *)detail;
 
 #pragma mark - 输入（PROTOCOL §3.1）
 

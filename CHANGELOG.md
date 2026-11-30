@@ -18,9 +18,12 @@
 - docs: RESULTS §5.52 补 720p 跨 WAN 四轮（46.5/58.5ms 贴线、0 丢帧）与客户端索引负载污染对照；sntp 交叉校准证实会话内 time-sync offset 误差 ~10ms 级；a02 README 增跑数前置条件
 - docs: A-02/NFR-02 关闭口径定稿（D-24）：低延迟链路 inband p50 判据（720p 39.5ms 达标；1080p 贴线记为已知边界），跨 WAN 只作数量级、不判失败；14×13 1080p 复测转非阻塞
 - docs: Q-01 定稿为 NAT 直连（D-25）：不做打洞/中继/overlay，公网暴露面靠指纹钉死兜住，组网方案列为后续
+- docs: M4 设计冻结：`docs/M4-DESIGN.md`（光标位置/形状通道、音频三连接架构 AAC-ELD、剪贴板可靠流与 concealed 过滤、B4b 移 M5）+ D-26..D-30 决策；PROTOCOL 升 v2-draft（§1 三连接/ALPN、§3.3 特性协商、§4.1–4.3 光标/音频/剪贴板包、§6 安全增项）；DESIGN 增 NFR-09..13、关闭 Q-02/Q-03/Q-05..Q-09；SECURITY-CHECKLIST 增 G 组（◻️ 待实现）
+- docs: M4-DESIGN §11 记录 M4.0 进度：协商已落地，C1/C2 多连接冒烟因 `M1QuicTransport` 单 `acceptedConnection` 待 M4.2 扩连接表（A-15/R-2）
 
 ### Added
 
+- feat: M4.0 特性协商骨架：`M1ControlSessionConfig.features` + `capabilities`/`session-start`/`session-ready` 贯通（空集不带字段，v1 线上兼容）、`M1FeaturesIntersect` 统一交集口径、`feature-status` 收发与委托、两端 `--features` 诊断开关；`feat-*` 单测 25 项
 - feat: B4 配对持久化：`M1KeychainPairingStore` 把 TOFU 指纹写入登录钥匙串；client `--fingerprint` 与 host `--allow-fingerprint` 改为首次给定、STREAMING 后自动保存，之后启动自动复用；新增 `--forget-pairing` 清除
 - test: `keychain_store_test` 覆盖保存/跨实例读取/upsert/非法值拒绝/清除幂等，`build_tests.sh` 自动跑（临时 service，测后清理）
 - test: `M1LivenessPolicy.h` 把 `M1StreamSession` 看门狗的建屏宽限/静默判定抽成纯函数，新增 `liveness_policy_test` 9 项断言（§5.50 D 两次误杀场景、20s 宽限边界、8000ms 阈值边界与「宽限只看最后一条消息时刻」口径），`build_tests.sh` 自动跑

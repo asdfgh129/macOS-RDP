@@ -3,7 +3,7 @@
 适用范围：VeilRD 主机（Tahoe 26.5.2）× 客户端（Sequoia 15.5）WAN 直连形态。
 本表既是设计对照，也是渗透/自查的执行清单：每项给出机制、代码位置、验证方式与当前状态。
 
-状态口径：✅ 已实现且有单测/真机证据；🟡 已实现、待真机逐项验收；❌ 已知缺口（M3 收口项）。
+状态口径：✅ 已实现且有单测/真机证据；🟡 已实现、待真机逐项验收；❌ 已知缺口（M3 收口项）；◻️ M4 设计已定、待实现（非当前缺口，见 D-26..D-30）。
 
 ## A. 身份与传输
 
@@ -22,7 +22,7 @@
 | B1 | 首次配对码 | 6 位码，Host 静态比对，Client 发 `pair-request`/Host 回 `pair-confirm` | `M1ControlSession.m` | 单测 `ctl-pair-code-*` | ✅ |
 | B2 | 配对码时效与试错锁定 | TTL 5min、连续 5 次失败锁定 10min（默认值） | `M1Pairing.h:75-78` | 单测（配对状态机用例） | ✅ |
 | B3 | TOFU 指纹变更检测 | 已配对后指纹不一致 → `M1PairingErrorFingerprintChanged` | `M1Pairing.m` | 单测 `fp-change-rejected` | ✅ |
-| B4 | 持久化 | Keychain `M1KeychainPairingStore`（service `com.veilrd.pairing`，account 区分 client/host）；首次 `--fingerprint`/`--allow-fingerprint`，STREAMING 后写入，之后启动自动复用；`--forget-pairing` 清除；管理 UI 归 M4 | `M1Pairing.h:100`、`M1Pairing.m` | 单测 `keychain_store_test`（保存/跨实例读取/upsert/非法拒绝/清除幂等） | ✅（CLI 层；UI 待 M4） |
+| B4 | 持久化 | Keychain `M1KeychainPairingStore`（service `com.veilrd.pairing`，account 区分 client/host）；首次 `--fingerprint`/`--allow-fingerprint`，STREAMING 后写入，之后启动自动复用；`--forget-pairing` 清除；管理 UI 归 M5（D-30） | `M1Pairing.h:100`、`M1Pairing.m` | 单测 `keychain_store_test`（保存/跨实例读取/upsert/非法拒绝/清除幂等） | ✅（CLI 层；UI 待 M5） |
 
 ## C. 输入注入边界（最高风险面）
 
@@ -63,6 +63,17 @@
 | F2 | 有序收尾 | SIGTERM/SIGINT → 停管线 → 还物理屏 → 销毁 VD → 摘 guardian | `Apps/HostAgent/Sources/main.m`（`handleTermination`） | **真机 PASS（§5.50 B）**：推流中 SIGTERM → 收尾取证完整、物理屏 ~1s 恢复、虚拟屏销毁、退出码 0；首测暴露「信号默认处置与 dispatch 事件竞争」缺陷，已用 SIG_IGN 修（`main.m`） | ✅ |
 | F3 | 崩溃兜底 | guardian 外部进程按快照恢复（Tahoe 上存在恢复失败边界，见 RESULTS-BY-OS §5.44） | `P0VStartGuardian` | **真机 PASS（§5.53）**：26 keep-main，推流中 SIGKILL 与收尾窗口崩溃两轮均 `ok=true`、~14s 内物理屏恢复、孤儿虚拟屏清理、进程无残留；独占档与 WindowServer 真挂起未覆盖 | ✅ |
 | F4 | 无人值守加固 | 自动登录 + LaunchAgent + 禁止闲置锁屏 + 输入钉死 | `Scripts/host-deploy/` | **真机 PASS（§5.50 C）**：安装脚本改写 plist 路径、`repo=` 自报正确、`.state/allow-fingerprint` 钉死生效、重启后 32s agent 自动就绪并可接入 | ✅ |
+
+## G. M4 子通道（光标/音频/剪贴板，◻️ 设计已定、待实现）
+
+| # | 检查项 | 机制 | 位置 | 验证 | 状态 |
+|---|---|---|---|---|---|
+| G1 | 子通道门控 | 音频/剪贴板/光标数据只在已钉死指纹 + STREAMING + `features` 协商成功时收发；失败只发 `feature-status` 降级。**协商与 feature-status 已落地（M4.0，单测 25 项）；数据面未实现** | PROTOCOL §3.3、§6（D-26）；`M1ControlSession.m` | 单测：未协商不收发；越权/畸形状态被拒（`feat-*`） | ◻️（协商已落地，数据面待实现） |
+| G2 | 光标位置包校验 | `P` 包 24B、坐标钳 [0,1]、未知 `displayID` 丢弃计数；限速 120Hz/屏 | PROTOCOL §4.1（D-27） | 单测：畸形/越界/超速 | ◻️ |
+| G3 | 光标形状防 DoS | `cursor-shape` PNG ≤128×128、≤64 KB、热点界内；解码失败即丢弃；客户端缓存 ≤32 项 | PROTOCOL §3/§6（D-27） | 单测：超限/畸形 PNG/热点越界 | ◻️ |
+| G4 | 音频包上限 | 单包 ≤1180 B、`codec` 白名单、抖动缓冲硬上限 120 ms、seq 缺口只计数 | PROTOCOL §4.2（D-28） | 单测：超长包/未知 codec/缓冲上限 | ◻️ |
+| G5 | 剪贴板内容边界 | concealed/transient/auto-generated 不同步；≤8 MiB、≤4 条/s；哈希防环；不落盘 | PROTOCOL §4.3（D-29） | 单测 + 真机：密码管理器复制不外流、防环 | ◻️ |
+| G6 | 子通道资源上限 | 每会话 C1/C2 各一条；重试 1s/2s/4s 三次后停；断线即释放 | `docs/M4-DESIGN.md` §3（D-26） | 真机：拔网/重建无句柄累积 | ◻️ |
 
 ## 渗透自查执行步骤（每次发布前）
 

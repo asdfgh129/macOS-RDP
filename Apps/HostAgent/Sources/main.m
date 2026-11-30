@@ -145,11 +145,13 @@ static void AgentServeUsage(void) {
         "       [--max-sessions N] [--display ID] [--mirror] [--keep-main]\n"
         "       [--inject record|real] [--identity PATH] [--pass PASS] [--out JSON]\n"
         "       [--allow-fingerprint HEX] [--forget-pairing]\n"
+        "       [--features cursor,audio,clipboard]\n"
         "  默认独占会话（按客户端规格建虚拟屏并禁物理屏）；--mirror 采物理主屏仅作诊断。\n"
         "  --inject 默认 record；双机真机验收改 real（需辅助功能授权）。\n"
         "  --allow-fingerprint 钉死允许接入的客户端证书指纹（NFR-07；成功后写入钥匙串，\n"
         "                     之后启动自动复用；不给且钥匙串为空则任何客户端可接入）。\n"
         "  --forget-pairing 清除钥匙串里保存的客户端指纹并退出。\n"
+        "  --features 声明本机支持的 M4 特性（诊断用；M4.0 只完成协商，数据面尚未启用）。\n"
         "  --max-sessions 默认 1（一个客户端一个 agent）；N>1 时每个会话结束即清理并等下一个，0=不限。\n");
 }
 
@@ -160,11 +162,30 @@ static BOOL AgentParseSpec(NSString *spec, int32_t *w, int32_t *h) {
     return YES;
 }
 
+// M4.0 特性名（--features）：只接受已知值，未知项丢弃并告警，避免拼写错误静默失效。
+static NSArray<NSString *> *AgentParseFeatures(NSString *text) {
+    if (text.length == 0) return @[];
+    NSArray<NSString *> *known = @[ M1FeatureCursor, M1FeatureAudio, M1FeatureClipboard ];
+    NSArray *raw = [text componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@", "]];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (NSString *name in raw) {
+        if (name.length == 0) continue;
+        if (![known containsObject:name]) {
+            fprintf(stderr, "⚠ 忽略未知特性: %s\n", name.UTF8String);
+            continue;
+        }
+        if (![out containsObject:name]) [out addObject:name];
+    }
+    return out;
+}
+
 static BOOL AgentRunServe(int argc, const char *argv[]) {
     uint16_t port = 0;
     NSString *portFile = nil, *outPath = nil, *specText = nil;
     NSString *identity = @".state/rdp-identity.p12", *pass = nil, *inject = @"record";
     NSString *allowFp = nil;
+    NSString *featuresText = nil;
     uint32_t waitMs = 15000;
     int durationMs = 5000, fps = 20;
     NSUInteger maxSessions = 1;
@@ -191,6 +212,7 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
         else if (!strcmp(a, "--mirror")) exclusive = NO;
         else if (!strcmp(a, "--keep-main")) keepMain = YES;
         else if (!strcmp(a, "--allow-fingerprint") && i + 1 < argc) allowFp = [NSString stringWithUTF8String:argv[++i]];
+        else if (!strcmp(a, "--features") && i + 1 < argc) featuresText = [NSString stringWithUTF8String:argv[++i]];
         else { AgentServeUsage(); return NO; }
     }
     if (specText && !AgentParseSpec(specText, &specW, &specH)) { AgentServeUsage(); return NO; }
@@ -242,6 +264,12 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
     host.localFingerprint = localFp;
     host.expectedFingerprint = pinnedFp;
     host.fps = fps;
+    NSArray<NSString *> *features = AgentParseFeatures(featuresText);
+    host.features = features;
+    if (features.count > 0) {
+        printf("  [特性] 本机声明支持: %s（M4.0 仅协商，数据面未启用）\n",
+               [features componentsJoinedByString:@","].UTF8String);
+    }
 
     // 显示事务串行队列：建屏/还屏都是秒级 WindowServer 事务，跨轮必须互斥。
     // 上一轮收尾还屏期间，下一位客户端的 session-start 要在这里排队等它做完，
@@ -726,6 +754,9 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
         }
         failedAttempts = 0;
         sessionsServed += 1;
+        NSArray<NSString *> *enabled = host.session.enabledFeatures ?: @[];
+        printf("  [特性] 本会话启用: %s\n",
+               enabled.count ? [enabled componentsJoinedByString:@","].UTF8String : "(无)");
         if (pinnedFromCLI) {
             NSString *savedFp = [pairingStore loadFingerprint];
             if (![savedFp isEqualToString:pinnedFp]) {

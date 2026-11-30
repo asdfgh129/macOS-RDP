@@ -11,6 +11,32 @@
 
 NSString * const M1ControlSessionErrorDomain = @"M1ControlSession";
 
+NSString * const M1FeatureCursor = @"cursor";
+NSString * const M1FeatureAudio = @"audio";
+NSString * const M1FeatureClipboard = @"clipboard";
+
+NSArray<NSString *> *M1FeaturesIntersect(NSArray *requested, NSArray *supported) {
+    if (![requested isKindOfClass:[NSArray class]] ||
+        ![supported isKindOfClass:[NSArray class]]) {
+        return @[];
+    }
+    NSSet *sup = [NSSet setWithArray:supported];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (id item in requested) {
+        if (![item isKindOfClass:[NSString class]] || [item length] == 0) continue;
+        if (![sup containsObject:item] || [seen containsObject:item]) continue;
+        [seen addObject:item];
+        [out addObject:item];
+    }
+    return out;
+}
+
+static BOOL M1FeatureStateValid(NSString *state) {
+    return [state isEqualToString:@"opening"] || [state isEqualToString:@"active"] ||
+           [state isEqualToString:@"failed"] || [state isEqualToString:@"disabled"];
+}
+
 static NSError *M1SessErr(M1ControlSessionErrorCode code, NSString *msg) {
     return [NSError errorWithDomain:M1ControlSessionErrorDomain code:code
                             userInfo:@{NSLocalizedDescriptionKey: msg ?: @""}];
@@ -35,6 +61,7 @@ static NSString *M1ArchName(void) {
         _fps = 20;
         _bitrateKbps = 12000;
         _heartbeatIntervalMs = 1000;
+        _features = @[];
     }
     return self;
 }
@@ -70,6 +97,8 @@ static NSString *M1ArchName(void) {
 @property (nonatomic, readwrite, nullable) NSString *sessionID;
 @property (nonatomic, readwrite) NSArray<NSDictionary *> *remoteDisplays;
 @property (nonatomic, readwrite, nullable) NSError *lastError;
+@property (nonatomic, readwrite) NSArray<NSString *> *enabledFeatures;
+@property (nonatomic, readwrite, nullable) NSDictionary *lastFeatureStatus;
 @property (nonatomic, strong) dispatch_queue_t hbQueue;
 @property (nonatomic, strong) dispatch_source_t hbTimer;
 @property (nonatomic, assign) BOOL began;
@@ -94,6 +123,7 @@ static NSString *M1ArchName(void) {
         _stateMachine = [P1SessionStateMachine new];
         _log = [NSMutableArray arrayWithObject:P1SessionStateName(P1SessionStateDiscovered)];
         _remoteDisplays = @[];
+        _enabledFeatures = @[];
         _hbQueue = dispatch_queue_create("m1.control.heartbeat", DISPATCH_QUEUE_SERIAL);
         atomic_init(&_inputSent, 0);
         atomic_init(&_inputReceived, 0);
@@ -233,6 +263,7 @@ static NSString *M1ArchName(void) {
     else if ([type isEqualToString:@"time-sync-reply"])  [self handleTimeSyncReply:message];
     else if ([type isEqualToString:@"session-update"])        [self handleSessionUpdate:message];
     else if ([type isEqualToString:@"session-update-result"]) [self handleSessionUpdateResult:message];
+    else if ([type isEqualToString:@"feature-status"])        [self handleFeatureStatus:message];
     else if ([type isEqualToString:@"bye"] || [type isEqualToString:@"session-error"]) {
         self.closed = YES;
         [self stopHeartbeat];
@@ -329,7 +360,10 @@ static NSString *M1ArchName(void) {
         @"fps": @(self.config.fps),
         @"bitrateKbps": @(self.config.bitrateKbps),
     };
-    if (![self sendPayload:caps]) return;
+    NSMutableDictionary *payload = [caps mutableCopy];
+    // M4.0：空特性集不写字段，线上载荷与 v1 字节级一致。
+    if (self.config.features.count > 0) payload[@"features"] = self.config.features;
+    if (![self sendPayload:payload]) return;
     // Host 自己发完能力集即进入 NEGOTIATED（本端语义里程碑，不需要对端确认）
     [self advance:@"capabilities"];
 }
@@ -337,6 +371,8 @@ static NSString *M1ArchName(void) {
 - (void)handleCapabilities:(NSDictionary *)msg {
     if (self.role != M1ControlRoleClient) return;
     self.remoteCapabilities = msg;
+    // M4.0：客户端要求 ∩ Host 支持；Host 未带 features 时自然为空（v1 行为）。
+    self.enabledFeatures = M1FeaturesIntersect(self.config.features, msg[@"features"]);
     if (![self advance:@"capabilities"]) return;
     // 协商完成，按 Host 能力集里的 fps/码率收敛请求
     NSNumber *hostFps = msg[@"fps"];
@@ -347,6 +383,8 @@ static NSString *M1ArchName(void) {
         @"fps": hostFps ?: @(self.config.fps),
         @"bitrateKbps": hostKbps ?: @(self.config.bitrateKbps),
     } mutableCopy];
+    // 客户端申报启用项；空则不发（Host 端按全关处理）。
+    if (self.enabledFeatures.count > 0) start[@"features"] = self.enabledFeatures;
     if (![self sendPayload:start]) return;
     [self advance:@"session-start"];
 }
@@ -372,6 +410,8 @@ static NSString *M1ArchName(void) {
                              @"detail": @"too many displays", @"recoverable": @NO }];
         return;
     }
+    // M4.0：只启用「客户端请求 ∩ 本端支持」；未请求/未支持的特性保持关闭。
+    self.enabledFeatures = M1FeaturesIntersect(msg[@"features"], self.config.features);
     if (![self advance:@"session-start"]) return;
 
     // 真实显示由 Host 的委托准备（建虚拟屏 → 禁物理屏）；没接委托时退回
@@ -408,8 +448,11 @@ static NSString *M1ArchName(void) {
     }
     NSString *sid = [[NSUUID UUID] UUIDString];
     self.sessionID = sid;
-    if (![self sendPayload:@{ @"type": @"session-ready", @"sessionID": sid,
-                              @"displays": displays }]) return;
+    NSMutableDictionary *ready = [@{ @"type": @"session-ready", @"sessionID": sid,
+                                     @"displays": displays } mutableCopy];
+    // M4.0：回实际启用项；空则不发（v1 字节级兼容）。
+    if (self.enabledFeatures.count > 0) ready[@"features"] = self.enabledFeatures;
+    if (![self sendPayload:ready]) return;
     [self advance:@"session-ready"];
 }
 
@@ -423,7 +466,53 @@ static NSString *M1ArchName(void) {
     self.sessionID = sid;
     NSArray *displays = msg[@"displays"];
     self.remoteDisplays = [displays isKindOfClass:[NSArray class]] ? displays : @[];
+    // Host 的确认是权威值，但仍过滤回本端请求集（防对端越权开启未请求特性）。
+    self.enabledFeatures = M1FeaturesIntersect(msg[@"features"], self.config.features);
     [self advance:@"session-ready"];
+}
+
+#pragma mark - 特性状态（PROTOCOL §3.3）
+
+- (BOOL)sendFeatureStatus:(NSString *)feature
+                    state:(NSString *)state
+                   detail:(nullable NSString *)detail {
+    if (self.role != M1ControlRoleHost) return NO;
+    if (self.sessionID.length == 0) return NO;              // session-ready 之后才有意义
+    if (![self.enabledFeatures containsObject:feature]) return NO;
+    if (!M1FeatureStateValid(state)) return NO;
+    NSMutableDictionary *payload = [@{
+        @"type": @"feature-status",
+        @"feature": feature,
+        @"state": state,
+    } mutableCopy];
+    if (detail.length > 0) payload[@"detail"] = detail;
+    return [self sendPayload:payload];
+}
+
+- (void)handleFeatureStatus:(NSDictionary *)msg {
+    if (self.role != M1ControlRoleClient) {
+        [self failWith:M1SessErr(M1ControlSessionErrorProtocol, @"Host 不应收到 feature-status")];
+        return;
+    }
+    NSString *feature = msg[@"feature"];
+    NSString *state = msg[@"state"];
+    NSString *detail = msg[@"detail"];
+    if (![feature isKindOfClass:[NSString class]] || feature.length == 0 ||
+        ![state isKindOfClass:[NSString class]] || !M1FeatureStateValid(state)) {
+        [self failWith:M1SessErr(M1ControlSessionErrorProtocol, @"feature-status 字段非法")];
+        return;
+    }
+    if (![self.enabledFeatures containsObject:feature]) {
+        // 未协商的特性状态属于对端越权/错配：忽略并计数，不掀会话（失败只降级）。
+        return;
+    }
+    self.lastFeatureStatus = @{ @"feature": feature, @"state": state,
+                                @"detail": detail ?: @"" };
+    if ([self.delegate respondsToSelector:
+            @selector(controlSession:didReceiveFeatureStatus:state:detail:)]) {
+        [self.delegate controlSession:self didReceiveFeatureStatus:feature
+                                state:state detail:detail];
+    }
 }
 
 - (void)handleHeartbeat:(NSDictionary *)msg {
