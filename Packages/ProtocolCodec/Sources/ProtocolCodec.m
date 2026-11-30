@@ -288,6 +288,175 @@ BOOL P1UnpackCursorPacket(NSData *data, P1CursorPacket *out, NSError **error) {
     return YES;
 }
 
+#pragma mark - 光标形状（v2-draft）
+
+const NSUInteger P1CursorShapeMaxPNGBytes = 64 * 1024;
+const NSUInteger P1CursorShapeMaxDimension = 128;
+const NSUInteger P1CursorShapeCacheLimit = 32;
+
+NSArray<NSString *> *P1CursorBuiltinShapeNames(void) {
+    static NSArray<NSString *> *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = @[ @"arrow", @"ibeam", @"hand", @"resize-h", @"resize-v" ];
+    });
+    return names;
+}
+
+BOOL P1CursorShapeNameIsKnown(NSString *name) {
+    return [name isKindOfClass:[NSString class]] &&
+           [P1CursorBuiltinShapeNames() containsObject:name];
+}
+
+// PNG 签名 + IHDR 宽高。只做结构检查，不完整解码：DoS 防线在这里，不是图像正确性。
+static BOOL P1CursorPNGDimensions(NSData *data, uint32_t *width, uint32_t *height) {
+    static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    if (data.length < 24) return NO;
+    const uint8_t *b = data.bytes;
+    if (memcmp(b, sig, 8) != 0) return NO;
+    if (memcmp(b + 12, "IHDR", 4) != 0) return NO;
+    uint32_t w = ((uint32_t)b[16] << 24) | ((uint32_t)b[17] << 16) |
+                 ((uint32_t)b[18] << 8) | (uint32_t)b[19];
+    uint32_t h = ((uint32_t)b[20] << 24) | ((uint32_t)b[21] << 16) |
+                 ((uint32_t)b[22] << 8) | (uint32_t)b[23];
+    if (w == 0 || h == 0) return NO;
+    if (width) *width = w;
+    if (height) *height = h;
+    return YES;
+}
+
+NSDictionary *P1CursorShapeValidate(NSDictionary *message, NSError **error) {
+    if (error) *error = nil;
+    if (![message isKindOfClass:[NSDictionary class]]) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"cursor-shape 不是对象");
+        return nil;
+    }
+    NSString *shapeID = message[@"shapeID"];
+    if (![shapeID isKindOfClass:[NSString class]] || shapeID.length == 0 ||
+        shapeID.length > 64) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"shapeID 非法");
+        return nil;
+    }
+    NSNumber *hx = message[@"hotspotX"];
+    NSNumber *hy = message[@"hotspotY"];
+    if (![hx isKindOfClass:[NSNumber class]] || ![hy isKindOfClass:[NSNumber class]]) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"热点缺失");
+        return nil;
+    }
+    NSInteger hotspotX = hx.integerValue;
+    NSInteger hotspotY = hy.integerValue;
+    if (hotspotX < 0 || hotspotY < 0 ||
+        hotspotX >= (NSInteger)P1CursorShapeMaxDimension ||
+        hotspotY >= (NSInteger)P1CursorShapeMaxDimension) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"热点越界");
+        return nil;
+    }
+
+    id builtin = message[@"builtin"];
+    id png = message[@"png"];
+    if ((builtin != nil) == (png != nil)) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader,
+                                  @"builtin 与 png 必须二选一");
+        return nil;
+    }
+    if (builtin != nil) {
+        if (!P1CursorShapeNameIsKnown(builtin)) {
+            if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"未知内置形状");
+            return nil;
+        }
+        return @{ @"shapeID": shapeID,
+                  @"hotspotX": @(hotspotX),
+                  @"hotspotY": @(hotspotY),
+                  @"builtin": builtin };
+    }
+
+    NSString *pngString = [png isKindOfClass:[NSString class]] ? png : nil;
+    if (pngString.length == 0) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"png 字段非法");
+        return nil;
+    }
+    // base64 膨胀上限先挡一层，避免为明显超限的载荷分配解码缓冲。
+    if (pngString.length > P1CursorShapeMaxPNGBytes * 4 / 3 + 64) {
+        if (error) *error = P1Err(P1ProtocolErrorPayloadTooLarge, @"PNG base64 过长");
+        return nil;
+    }
+    NSData *pngData = [[NSData alloc] initWithBase64EncodedString:pngString
+                                                           options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    if (pngData.length == 0) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"PNG base64 解码失败");
+        return nil;
+    }
+    if (pngData.length > P1CursorShapeMaxPNGBytes) {
+        if (error) *error = P1Err(P1ProtocolErrorPayloadTooLarge, @"PNG 超过 64 KiB");
+        return nil;
+    }
+    uint32_t w = 0, h = 0;
+    if (!P1CursorPNGDimensions(pngData, &w, &h)) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"PNG 签名/IHDR 非法");
+        return nil;
+    }
+    if (w > P1CursorShapeMaxDimension || h > P1CursorShapeMaxDimension) {
+        if (error) *error = P1Err(P1ProtocolErrorPayloadTooLarge, @"PNG 超过 128×128");
+        return nil;
+    }
+    if (hotspotX >= (NSInteger)w || hotspotY >= (NSInteger)h) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"热点在图外");
+        return nil;
+    }
+    return @{ @"shapeID": shapeID,
+              @"hotspotX": @(hotspotX),
+              @"hotspotY": @(hotspotY),
+              @"pngData": pngData };
+}
+
+@interface P1CursorShapeCache () {
+    NSMutableDictionary<NSString *, NSDictionary *> *_byID;
+    NSMutableArray<NSString *> *_order;
+    NSUInteger _evictions;
+}
+@end
+
+@implementation P1CursorShapeCache
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _byID = [NSMutableDictionary dictionary];
+        _order = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (NSUInteger)count { @synchronized (self) { return _byID.count; } }
+- (NSUInteger)evictions { @synchronized (self) { return _evictions; } }
+
+- (BOOL)storeShape:(NSDictionary *)shape {
+    NSString *sid = shape[@"shapeID"];
+    if (![sid isKindOfClass:[NSString class]] || sid.length == 0) return NO;
+    @synchronized (self) {
+        if (_byID[sid]) return NO;   // 同 ID 不重存、不扰动淘汰顺序
+        _byID[sid] = shape;
+        [_order addObject:sid];
+        while (_order.count > P1CursorShapeCacheLimit) {
+            NSString *oldest = _order.firstObject;
+            [_order removeObjectAtIndex:0];
+            [_byID removeObjectForKey:oldest];
+            _evictions += 1;
+        }
+        return YES;
+    }
+}
+
+- (NSDictionary *)shapeForID:(NSString *)shapeID {
+    if (shapeID.length == 0) return nil;
+    @synchronized (self) { return _byID[shapeID]; }
+}
+
+- (NSArray<NSString *> *)shapeIDs {
+    @synchronized (self) { return [_order copy]; }
+}
+
+@end
+
 NSArray<NSData *> *P1FragmentPayload(NSData *payload, P1FrameHeader proto, NSError **error) {
     if (error) *error = nil;
     if (payload.length == 0) {

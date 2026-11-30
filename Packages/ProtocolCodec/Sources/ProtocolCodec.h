@@ -114,6 +114,34 @@ BOOL P1UnpackCursorPacket(NSData *data, P1CursorPacket *out, NSError * _Nullable
 uint16_t P1CursorCoordinateToWire(double normalized);
 double   P1CursorCoordinateFromWire(uint16_t wire);
 
+#pragma mark - 光标形状（v2-draft，PROTOCOL.md §4.2）
+
+// cursor-shape 控制消息是低频可靠路径：Host 只发内容标识 + PNG/builtin，
+// Client 按 shapeID 缓存去重（≤32 项）后覆盖叠加层。
+extern const NSUInteger P1CursorShapeMaxPNGBytes;    // 64 KiB（解码后）
+extern const NSUInteger P1CursorShapeMaxDimension;   // 128（宽、高各自的上限）
+extern const NSUInteger P1CursorShapeCacheLimit;     // 32（FIFO 淘汰）
+
+// 内置形状名：arrow / ibeam / hand / resize-h / resize-v。
+NSArray<NSString *> *P1CursorBuiltinShapeNames(void);
+BOOL P1CursorShapeNameIsKnown(NSString *name);
+
+// 校验并归一化 cursor-shape 载荷（type 可含可省）。成功返回
+// @{shapeID, hotspotX, hotspotY, builtin 或 pngData}；畸形/越界返回 nil 并写 error。
+// 安全边界（G3）：PNG 必须真 PNG、≤128×128、≤64 KiB，热点必须在图内；
+// 解析失败只丢弃该消息，由调用方计数，不当作协议违例掀会话。
+NSDictionary * _Nullable P1CursorShapeValidate(NSDictionary *message,
+                                               NSError * _Nullable * _Nullable error);
+
+// Client 形状缓存：shapeID 去重，超出 32 项按插入顺序淘汰。
+@interface P1CursorShapeCache : NSObject
+@property (nonatomic, readonly) NSUInteger count;
+@property (nonatomic, readonly) NSUInteger evictions;
+- (BOOL)storeShape:(NSDictionary *)shape;   // 归一化记录；已存在返回 NO
+- (NSDictionary * _Nullable)shapeForID:(NSString *)shapeID;
+- (NSArray<NSString *> *)shapeIDs;
+@end
+
 // 把一帧编码数据切成若干分片，每片已带好 26 字节头并返回完整可发送的 NSData。
 // 分片载荷上限 P1FrameMaxPayload，片段数上限 P1FrameMaxFragments。
 NSArray<NSData *> * _Nullable P1FragmentPayload(NSData *payload,

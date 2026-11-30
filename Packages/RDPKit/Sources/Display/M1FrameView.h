@@ -61,9 +61,15 @@ NS_ASSUME_NONNULL_BEGIN
     NS_SWIFT_NAME(updateCursor(at:visible:buttonDown:));
 // 会话结束/换屏时收起叠加层并恢复本机指针（幂等，主线程调用）。
 - (void)resetCursorOverlay;
+// M4.1b（FR-10）：叠加层形状（全局，不分屏）。builtin 取
+// arrow/ibeam/hand/resize-h/resize-v，未知名称回退箭头；PNG 为已校验位图
+// （≤128×128），hotspot 为形状内热点（左上原点，pt）。可先于位置包调用。
+- (void)updateCursorShapeWithBuiltin:(NSString *)builtin;
+- (void)updateCursorShapeWithPNGData:(NSData *)pngData hotspot:(CGPoint)hotspot;
 @property (nonatomic, readonly) BOOL cursorOverlayVisible;
 @property (nonatomic, readonly) NSUInteger cursorEventsApplied;
 @property (nonatomic, readonly) NSUInteger cursorOverlayTimeouts;   // 250ms 无包自动收起次数
+@property (nonatomic, readonly) NSUInteger cursorShapeApps;         // 形状应用次数
 
 @property (nonatomic, readonly) CGSize videoSize;       // 最近一帧的像素尺寸
 @property (nonatomic, readonly) CGRect videoRect;        // letterbox 后的画面矩形（视图坐标）

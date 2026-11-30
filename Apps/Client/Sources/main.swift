@@ -231,11 +231,47 @@ final class DisplaySlot {    let window: NSWindow
 final class DisplayRouter {
     private let lock = NSLock()
     private var views: [UInt32: M1FrameView] = [:]
+    // 形状是全局的（不分屏）；窗口晚建/换屏后要补一次，否则新视图停在默认箭头。
+    private var lastBuiltinShape: String?
+    private var lastPNGShape: (Data, CGPoint)?
 
     func bind(_ view: M1FrameView, displayID: UInt32) {
         lock.lock()
         views[displayID] = view
+        let builtin = lastBuiltinShape
+        let png = lastPNGShape
         lock.unlock()
+        if let b = builtin {
+            view.updateCursorShape(withBuiltin: b)
+        } else if let p = png {
+            view.updateCursorShape(withPNGData: p.0, hotspot: p.1)
+        }
+    }
+
+    /// M4.1b：Host 上报的光标形状应用到所有窗口（形状全局，只有位置按屏）。
+    func applyCursorShape(_ shape: [AnyHashable: Any]) {
+        let hx = CGFloat((shape["hotspotX"] as? NSNumber)?.doubleValue ?? 0)
+        let hy = CGFloat((shape["hotspotY"] as? NSNumber)?.doubleValue ?? 0)
+        let builtin = shape["builtin"] as? String
+        let png = shape["pngData"] as? Data
+        guard builtin != nil || png != nil else { return }
+        lock.lock()
+        if let b = builtin {
+            lastBuiltinShape = b
+            lastPNGShape = nil
+        } else if let p = png {
+            lastPNGShape = (p, CGPoint(x: hx, y: hy))
+            lastBuiltinShape = nil
+        }
+        let all = Array(views.values)
+        lock.unlock()
+        for v in all {
+            if let b = builtin {
+                v.updateCursorShape(withBuiltin: b)
+            } else if let p = png {
+                v.updateCursorShape(withPNGData: p, hotspot: CGPoint(x: hx, y: hy))
+            }
+        }
     }
 
     func view(for displayID: UInt32) -> M1FrameView? {
@@ -485,6 +521,10 @@ func runConnect() -> Int32 {
                                                      buttonDown: buttonDown)
         }
     }
+    // M4.1b：形状走控制消息（控制交付队列），全局应用到所有窗口。
+    client.onCursorShape = { shape in
+        DispatchQueue.main.async { router.applyCursorShape(shape) }
+    }
     func wireSlot(_ slot: DisplaySlot) {
         slot.view.onInputEvent = { event in
             do {
@@ -714,8 +754,10 @@ func runConnect() -> Int32 {
     let inputFailed = slots.reduce(0) { $0 + $1.inputFailed }
     let cursorApplied = slots.reduce(0) { $0 + $1.view.cursorEventsApplied }
     let cursorTimeouts = slots.reduce(0) { $0 + $1.view.cursorOverlayTimeouts }
+    let cursorShapeApplied = slots.reduce(0) { $0 + $1.view.cursorShapeApps }
     print("client: 光标包=\(client.cursorDatagrams) 应用=\(cursorApplied) "
-          + "超时收起=\(cursorTimeouts) 拒绝=\(client.cursorRejected) 乱序丢=\(client.cursorStale)")
+          + "超时收起=\(cursorTimeouts) 拒绝=\(client.cursorRejected) 乱序丢=\(client.cursorStale) "
+          + "形状应用=\(cursorShapeApplied)")
     print("client: 重组完成=\(totalCompleted) 解码=\(totalDecoded) 丢帧=\(totalDropped) "
           + "渲染=\(totalRendered) 渲染丢帧=\(totalRenderDropped)")
     print("client: 上屏 p50=\(maxP50) ms p95=\(maxP95) ms "
@@ -748,6 +790,7 @@ func runConnect() -> Int32 {
         "cursorTimeouts": cursorTimeouts,
         "cursorRejected": client.cursorRejected,
         "cursorStale": client.cursorStale,
+        "cursorShapesApplied": cursorShapeApplied,
         "reconnects": reconnects,
         "maxControlGapMs": client.maxControlGapMs,
         "savedPNG": client.savedFrames,

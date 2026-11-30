@@ -14,6 +14,7 @@
 #import <ImageIO/ImageIO.h>
 #import <libproc.h>
 #import <unistd.h>
+#include <dlfcn.h>
 
 #import "ProtocolCodec.h"
 #import "M1DatagramSink.h"
@@ -68,6 +69,58 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
 }
 @end
 
+#pragma mark - 光标形状采样（M4.1b）
+
+// A-10 试验记录：CGSGetCursorData 等私有 SPI 在 Tahoe 26 是否保留待实测。
+// 本版不链接 SPI，只用公开 NSCursor 内置表；这里仅探测符号存在性写进诊断。
+static BOOL M1CursorSPIDataAvailable(void) {
+    static BOOL available;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        available = dlsym(RTLD_DEFAULT, "CGSGetCursorData") != NULL;
+    });
+    return available;
+}
+
+// 内置形状表：热点必须与 M1FrameView 的绘制表一致（形状全局、热点按形状固定）。
+// 只认同标准系统光标；应用自绘光标回退箭头（A-10 已知限制，比画错形状安全）。
+static NSString *M1CurrentCursorBuiltinName(NSNumber **hotspotX, NSNumber **hotspotY) {
+    static NSArray<NSDictionary *> *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // 非 NSApplication 进程（host agent / 自检工具）里标准光标对象在 AppKit
+        // 显式加载前全是 nil（2026-11-30 实测：arrow/IBeam 返回 nil，字典字面量崩溃）。
+        if (NSApp == nil) NSApplicationLoad();
+        NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
+        void (^add)(NSString *, NSCursor *, NSInteger, NSInteger) =
+            ^(NSString *name, NSCursor *cur, NSInteger hx, NSInteger hy) {
+                if (!cur) return;   // 个别系统光标缺失：跳过，回退箭头
+                [rows addObject:@{ @"name": name, @"cursor": cur,
+                                   @"hotspotX": @(hx), @"hotspotY": @(hy) }];
+            };
+        add(@"arrow",    [NSCursor arrowCursor],            1,  1);
+        add(@"ibeam",    [NSCursor IBeamCursor],            6,  11);
+        add(@"hand",     [NSCursor pointingHandCursor],     10, 2);
+        add(@"resize-h", [NSCursor resizeLeftRightCursor],  12, 6);
+        add(@"resize-v", [NSCursor resizeUpDownCursor],     6,  12);
+        table = rows;
+    });
+    NSCursor *cur = [NSCursor currentSystemCursor] ?: [NSCursor arrowCursor];
+    NSData *tiff = cur.image.TIFFRepresentation;
+    for (NSDictionary *row in table) {
+        NSCursor *known = row[@"cursor"];
+        NSData *kt = known.image.TIFFRepresentation;
+        if (cur == known || (tiff && kt && [tiff isEqualToData:kt])) {
+            if (hotspotX) *hotspotX = row[@"hotspotX"];
+            if (hotspotY) *hotspotY = row[@"hotspotY"];
+            return row[@"name"];
+        }
+    }
+    if (hotspotX) *hotspotX = @1;
+    if (hotspotY) *hotspotY = @1;
+    return @"arrow";
+}
+
 #pragma mark - M1StreamNode
 
 @interface M1StreamNode ()
@@ -90,6 +143,12 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
 @property (nonatomic, assign) BOOL cursorPrimed;   // 首包无条件发送（含初始不可见）
 // Client：最近应用的光标包 seq（会话内单调）；新一轮接入要清零（Host 每轮从 1 重发）。
 @property (nonatomic, assign) uint32_t cursorLastSeq;
+// M4.1b Host：形状采样跑主队列（AppKit 光标 API 只在主线程可靠），变化才发。
+@property (nonatomic, strong, nullable) dispatch_source_t cursorShapeTimer;
+@property (nonatomic, copy, nullable) NSString *cursorShapeSignature;
+@property (nonatomic, assign) BOOL cursorSPIAvailable;   // A-10：CGSGetCursorData 是否存在
+// M4.1b Client：形状缓存（shapeID 去重、≤32 项 FIFO），跨会话保留。
+@property (nonatomic, strong) P1CursorShapeCache *cursorShapeCache;
 // 一次接入只通知一次（bye 正常挥手与传输失败可能双双到达）。
 @property (nonatomic, assign) BOOL sessionClosedNotified;
 // 会话收尾时留存最后一轮控制面计数（link/channel 随即拆掉，不能再实时读）。
@@ -117,6 +176,8 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
         _bitrateKbps = 12000;
         _controlArrivals = [NSMutableArray array];
         _cursorQueue = dispatch_queue_create("m1.stream.cursor", DISPATCH_QUEUE_SERIAL);
+        _cursorShapeCache = [P1CursorShapeCache new];
+        _cursorSPIAvailable = M1CursorSPIDataAvailable();
         _simState = 0x9E3779B97F4A7C15ull ^ (uint64_t)getpid();
     }
     return self;
@@ -253,6 +314,7 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
     self.streamStartMs = 0;
     self.lastControlArrivalMs = 0;
     self.cursorLastSeq = 0;
+    self.cursorShapeSignature = nil;
     @synchronized (self.controlArrivals) { [self.controlArrivals removeAllObjects]; }
 }
 
@@ -323,6 +385,7 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
     @synchronized (self.controlArrivals) { [self.controlArrivals removeAllObjects]; }
     self.sessionClosedNotified = NO;
     self.cursorLastSeq = 0;
+    self.cursorShapeSignature = nil;
 
     M1QuicTransport *t = [[M1QuicTransport alloc] initAsClientToHost:host
                                                                 port:port
@@ -358,6 +421,7 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
     self.lastControlArrivalMs = 0;
     @synchronized (self.controlArrivals) { [self.controlArrivals removeAllObjects]; }
     self.cursorLastSeq = 0;
+    self.cursorShapeSignature = nil;
 
     self.streamConn = conn;
     self.sessionTransport = conn;
@@ -498,6 +562,7 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
                               10ull * NSEC_PER_MSEC, 2ull * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(t, ^{ [weakSelf cursorReportTick]; });
     dispatch_resume(t);
+    [self startCursorShapeSampling];
     printf("  [光标] 开始上报 %lu 块屏（100Hz 轮询 / 0.5pt 阈值 / 200ms 保活）\n",
            (unsigned long)ids.count);
     return YES;
@@ -505,10 +570,54 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
 
 - (void)stopCursorReporting {
     dispatch_source_t t = self.cursorTimer;
-    if (!t) return;
-    self.cursorTimer = nil;
-    self.cursorDisplayIDs = nil;
-    dispatch_source_cancel(t);
+    if (t) {
+        self.cursorTimer = nil;
+        self.cursorDisplayIDs = nil;
+        dispatch_source_cancel(t);
+    }
+    dispatch_source_t st = self.cursorShapeTimer;
+    if (st) {
+        self.cursorShapeTimer = nil;
+        self.cursorShapeSignature = nil;
+        dispatch_source_cancel(st);
+    }
+}
+
+// 形状低频（4Hz）可靠同步：主队列上比对当前系统光标与内置表，变化才发一条。
+- (void)startCursorShapeSampling {
+    if (self.cursorShapeTimer) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                 dispatch_get_main_queue());
+    self.cursorShapeTimer = t;
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 0),
+                              250ull * NSEC_PER_MSEC, 50ull * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(t, ^{ [weakSelf cursorShapeTick]; });
+    dispatch_resume(t);
+}
+
+- (void)cursorShapeTick {
+    if (!self.isHost || !self.streaming) { [self stopCursorReporting]; return; }
+    M1ControlSession *sess = self.session;
+    if (!sess || sess.stateMachine.state != P1SessionStateStreaming) {
+        [self stopCursorReporting];
+        return;
+    }
+    NSNumber *hx = nil, *hy = nil;
+    NSString *name = M1CurrentCursorBuiltinName(&hx, &hy);
+    if (name.length == 0) return;
+    NSString *sig = [NSString stringWithFormat:@"%@:%@x%@", name, hx, hy];
+    if ([sig isEqualToString:self.cursorShapeSignature]) return;
+    NSDictionary *shape = @{
+        @"shapeID": [@"builtin-" stringByAppendingString:name],
+        @"hotspotX": hx,
+        @"hotspotY": hy,
+        @"builtin": name,
+    };
+    NSError *err = nil;
+    if ([sess sendCursorShape:shape error:&err]) {
+        self.cursorShapeSignature = sig;
+    }
 }
 
 // 与 M1InputInjector 同一坐标约定：CGEvent 位置与 CGDisplayBounds 都在全局 Quartz
@@ -710,6 +819,12 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
     d[@"cursorStale"] = @(self.cursorStale);
     d[@"cursorSent"] = @(self.cursorPacketsSent);
     d[@"cursorSendFailures"] = @(self.cursorSendFailures);
+    d[@"cursorShapesSent"] = @(self.session.cursorShapesSent);
+    d[@"cursorShapesReceived"] = @(self.session.cursorShapesReceived);
+    d[@"cursorShapesRejected"] = @(self.session.cursorShapesRejected);
+    d[@"cursorShapeCached"] = @(self.cursorShapeCache.count);
+    d[@"cursorShapeEvicted"] = @(self.cursorShapeCache.evictions);
+    d[@"cursorSPI"] = @(self.cursorSPIAvailable);
     M1ControlChannel *ch = self.channel;
     d[@"chanSent"] = @(ch.sentCount);
     d[@"chanReceived"] = @(ch.receivedCount);
@@ -771,6 +886,12 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
 
 - (void)controlSession:(M1ControlSession *)session didReceiveInputEvent:(NSDictionary *)event {
     if (self.onInputEvent) self.onInputEvent(event);
+}
+
+- (void)controlSession:(M1ControlSession *)session didReceiveCursorShape:(NSDictionary *)shape {
+    if (session != self.session) return;
+    [self.cursorShapeCache storeShape:shape];
+    if (self.onCursorShape) self.onCursorShape(shape);
 }
 
 - (void)controlSession:(M1ControlSession *)session

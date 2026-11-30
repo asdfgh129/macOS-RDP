@@ -112,7 +112,7 @@ Host 保持 `showsCursor = NO`（帧里不含光标），另起 100 Hz 定时器
 
 macOS 没有公开 API 从系统层取「当前全局光标图像」（`NSCursor.current` 只反映本进程）。两条路：
 
-1. **内置形状表（先做）**：客户端按最近一次 `input` 上下文猜形状（默认箭头；`kind:"text"` 或已知编辑区域场景交给 M5 上下文推断），先保证「位置对、无拖影」。这已经解决 FR-10 的核心动机（光标被烧进视频帧导致运动模糊/延迟一个帧周期）。
+1. **内置形状表（先做）**：M4.1b 实测 Host 可用公开 `NSCursor.currentSystemCursor` 分类标准光标（需 `NSApplicationLoad()`），因此形状由 Host 采样后经 `cursor-shape` 下发，客户端不再靠 `input` 上下文猜；默认箭头、未知回退箭头。这已经解决 FR-10 的核心动机（光标被烧进视频帧导致运动模糊/延迟一个帧周期）。
 2. **私有 SPI 试验（Q-05）**：Host 用 `CGSGetCursorData`/cursor seed 取 1x 光栅 + 热点，变化时发 `cursor-shape`（控制通道，低频、需可靠，PNG base64 ≤64 KB，服务端/客户端都校验尺寸 ≤128×128 与热点边界）。Tahoe 26 是否保留该 SPI 待实测；不可用则留在内置表，不阻塞 M4。
 
 ```json
@@ -121,6 +121,14 @@ macOS 没有公开 API 从系统层取「当前全局光标图像」（`NSCursor
 ```
 
 `shapeID` = PNG 内容哈希，客户端缓存 ≤32 项；同 ID 不再重发。形状全局（不分屏），只有位置按屏。
+
+**实现（M4.1b，2026-11-30）**：两条路都留了口子，Host 当前只发内置表：
+
+- Host 主队列 4Hz 采样 `NSCursor.currentSystemCursor`，按 TIFF 与标准光标对象比对分类 arrow/ibeam/hand/resize-h/resize-v，变化才发一条 `cursor-shape`；热点按形状固定在两端同表（arrow 1,1 / ibeam 6,11 / hand 10,2 / resize-h 12,6 / resize-v 6,12）。自定义光标回退箭头（比画错安全）。
+- **A-10 结论**：本机（Sequoia 15.5 Intel）进程内 `dlsym` 查 `CGSGetCursorData`/`CGSCurrentCursorSeed` 均不可见（未链接 SkyLight），SPI 试验按计划停在「符号探针」一步，不加载私有框架；`cursorSPI` 写进诊断，Tahoe 复测时再看。
+- 采样前需 `NSApplicationLoad()`：非 NSApplication 进程里 `+[NSCursor arrowCursor]` 等标准光标在加载 AppKit 前返回 nil（实测会让字典字面量崩溃），加载后正常。
+- 协议侧 `P1CursorShapeValidate` 校验 shapeID（1–64）、热点 0–127、builtin 与 PNG 二选一、PNG 签名/IHDR ≤128×128、解码后 ≤64 KiB、热点在图内；畸形消息丢弃计数（G3），不掀会话。Client `P1CursorShapeCache` 以 shapeID 去重、32 项 FIFO。
+- PNG 路径已贯通（`M1FrameView.updateCursorShapeWithPNGData:hotspot:`），Host 暂不产生 PNG；后续若 SPI 可用只需替换 Host 侧取值，协议与客户端无需改动。
 
 ### 4.3 客户端渲染
 
@@ -294,7 +302,14 @@ macOS 没有公开 API 从系统层取「当前全局光标图像」（`NSCursor
 - Host 上报：`startCursorReportingForDisplayIDs:`（要求 STREAMING 且协商启用 cursor）独立 100Hz 串行定时器；`CGEventGetLocation` + `CGDisplayBounds` 归一化（与 `M1InputInjector` 同一坐标约定）；移动 ≥0.5pt / 可见性 / 按键翻转才发，静止 200ms 保活，首包无条件发送（含初始不可见）；`P` 包走优先队列，不与整帧分片排队（A-14）。会话关闭/换轮/关停自动停表。
 - Client：`'P'` 首字节分流 → `onCursorDatagram:` 解码（seq 未前进的乱序/重复包计入 `cursorStale` 并丢弃）→ `onCursorEvent` 回调；`M1FrameView` 新增独立 CALayer 叠加层（18×24 2x 箭头，视频 layer 之上，不过帧队列）、250ms 无包自动收起、进入视图隐藏本机指针 / 离开、超时、换屏、会话结束恢复（`NSCursor` hide/unhide 成对计数）。
 - 诊断：`dgramCursor`/`cursorRejected`/`cursorStale`/`cursorSent`/`cursorSendFailures`；client 汇总打印 `光标包/应用/超时收起/拒绝/乱序丢`，host 打印 `sent/fail`。回环自检（`Tests/stream_session_selftest.m`）新增真实 QUIC 端到端断言：sent=2 / received=2 / rejected=0、指针在主屏时可见位为真。
-- 未做（M4.1b）：`cursor-shape` 形状通道与内置形状表、私有 SPI 形状探针（A-10）；I-beam/hand 等按形状绘制。当前统一箭头。
+**M4.1b 实现进度（2026-11-30，形状通道已完成）**：
+
+- 协议/安全：`P1CursorShapeValidate` + `P1CursorShapeCache`（见 §4.2 实现段），单测 19 项（内置/unknown/双字段/缺字段/空 ID/负热点/上限、PNG 合法/热点越界/超宽/超 64 KiB/坏 base64、缓存去重/FIFO 淘汰/顺序）。
+- 控制面：`M1ControlSession.sendCursorShape:error:`（Host，仅 STREAMING 且 cursor 已启用）与 `handleCursorShape:`（Client，未协商/畸形丢弃计数 `cursorShapesRejected`）；delegate `controlSession:didReceiveCursorShape:`。
+- 渲染：`M1FrameView` 内置五形状 2x 绘制 + PNG 路径，按热点定位（图层锚点左上角 = 光标点 − 热点），未知形状回退箭头；形状全局，客户端 App 应用到所有窗口，新绑定窗口补发最近形状。
+- 诊断：`cursorShapesSent/Received/Rejected`、`cursorShapeCached/Evicted`、`cursorSPI`；client 打印 `形状应用`，host 打印 `光标形状 sent` 与 SPI 可用性。
+- 回环自检：真实 QUIC 上断言形状到达且 rejected=0（`Tests/stream_session_selftest.m`）。全量单测 395 项 PASS。
+- 已知限制（A-10）：SPI 不可用，Host 只能识别标准系统光标；应用自绘光标回退箭头。
 
 排期约束：13/14 到 12-02 20:48 前不可用；WAN 测试依赖 26 可用性。
 

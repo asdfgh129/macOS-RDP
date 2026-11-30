@@ -118,6 +118,9 @@ static NSString *M1PrintableCharacters(NSEvent *event) {
 @property (nonatomic, assign) BOOL systemCursorHidden;
 @property (nonatomic, assign) NSUInteger cursorEventsApplied;
 @property (nonatomic, assign) NSUInteger cursorOverlayTimeouts;
+@property (nonatomic, copy) NSString *cursorShapeName;
+@property (nonatomic, assign) CGPoint cursorShapeHotspot;   // 形状内热点（左上原点，pt）
+@property (nonatomic, assign) NSUInteger cursorShapeApps;
 @property (nonatomic, assign, readwrite) double lastRenderMs;
 @property (nonatomic, assign, readwrite) double maxRenderMs;
 @property (nonatomic, assign, readwrite) double warmUpMs;
@@ -668,32 +671,108 @@ static const CGFloat kM1CursorArrowW = 18.0;
 static const CGFloat kM1CursorArrowH = 24.0;
 static const NSTimeInterval kM1CursorStaleAfter = 0.25;   // 秒；主机静止也有 200ms 保活包
 
-// 2x 箭头光标：白填充 + 黑描边，深浅背景都看得清。热点在箭头尖（图层左上）。
-static CGImageRef M1CreateCursorArrowImage(void) {
-    size_t w = (size_t)(kM1CursorArrowW * 2), h = (size_t)(kM1CursorArrowH * 2);
-    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, M1ViewSRGBColorSpace(),
+static BOOL M1CursorBuiltinKnown(NSString *name) {
+    static NSArray<NSString *> *known;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        known = @[ @"arrow", @"ibeam", @"hand", @"resize-h", @"resize-v" ];
+    });
+    return [name isKindOfClass:[NSString class]] && [known containsObject:name];
+}
+
+// 内置形状几何与热点，必须与 M1StreamSession 的采样表一致（形状全局、热点按形状固定）。
+static void M1CursorBuiltinGeometry(NSString *builtin, CGFloat *w, CGFloat *h,
+                                    CGFloat *hx, CGFloat *hy) {
+    CGFloat gw = kM1CursorArrowW, gh = kM1CursorArrowH, ghx = 1, ghy = 1;
+    if ([builtin isEqualToString:@"ibeam"])          { gw = 12; gh = 24; ghx = 6;  ghy = 11; }
+    else if ([builtin isEqualToString:@"hand"])      { gw = 20; gh = 20; ghx = 10; ghy = 2; }
+    else if ([builtin isEqualToString:@"resize-h"])  { gw = 24; gh = 12; ghx = 12; ghy = 6; }
+    else if ([builtin isEqualToString:@"resize-v"])  { gw = 12; gh = 24; ghx = 6;  ghy = 12; }
+    if (w) *w = gw;
+    if (h) *h = gh;
+    if (hx) *hx = ghx;
+    if (hy) *hy = ghy;
+}
+
+// 2x 内置形状：白填充/白描边打底 + 黑描边，深浅背景都看得清。
+static CGImageRef M1CreateCursorShapeImage(NSString *builtin) {
+    if (!M1CursorBuiltinKnown(builtin)) builtin = @"arrow";
+    CGFloat w = 0, h = 0;
+    M1CursorBuiltinGeometry(builtin, &w, &h, NULL, NULL);
+    size_t pw = (size_t)(w * 2), ph = (size_t)(h * 2);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, pw, ph, 8, 0, M1ViewSRGBColorSpace(),
                                              kCGImageAlphaPremultipliedLast);
     if (!ctx) return NULL;
     // 翻成「y 向下」再画，图层 contents 才会以左上为原点显示。
-    CGContextTranslateCTM(ctx, 0, h);
+    CGContextTranslateCTM(ctx, 0, ph);
     CGContextScaleCTM(ctx, 2.0, -2.0);
     CGContextSetLineJoin(ctx, kCGLineJoinRound);
-    CGContextSetLineWidth(ctx, 1.4);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+
     CGMutablePathRef path = CGPathCreateMutable();
-    CGPathMoveToPoint(path, NULL, 1.0, 1.0);
-    CGPathAddLineToPoint(path, NULL, 1.0, 18.5);
-    CGPathAddLineToPoint(path, NULL, 6.0, 13.5);
-    CGPathAddLineToPoint(path, NULL, 9.0, 21.0);
-    CGPathAddLineToPoint(path, NULL, 12.0, 19.7);
-    CGPathAddLineToPoint(path, NULL, 9.1, 12.3);
-    CGPathAddLineToPoint(path, NULL, 15.5, 12.3);
-    CGPathCloseSubpath(path);
-    CGContextAddPath(ctx, path);
-    CGContextSetFillColorWithColor(ctx, CGColorGetConstantColor(kCGColorWhite));
-    CGContextFillPath(ctx);
-    CGContextAddPath(ctx, path);
-    CGContextSetStrokeColorWithColor(ctx, CGColorGetConstantColor(kCGColorBlack));
-    CGContextStrokePath(ctx);
+    BOOL fill = YES;
+    if ([builtin isEqualToString:@"ibeam"]) {
+        CGPathMoveToPoint(path, NULL, 6, 2);
+        CGPathAddLineToPoint(path, NULL, 6, 22);
+        CGPathMoveToPoint(path, NULL, 3, 2);
+        CGPathAddLineToPoint(path, NULL, 9, 2);
+        CGPathMoveToPoint(path, NULL, 3, 22);
+        CGPathAddLineToPoint(path, NULL, 9, 22);
+        fill = NO;
+    } else if ([builtin isEqualToString:@"resize-h"]) {
+        CGPathMoveToPoint(path, NULL, 2, 6);
+        CGPathAddLineToPoint(path, NULL, 22, 6);
+        CGPathMoveToPoint(path, NULL, 6, 3);
+        CGPathAddLineToPoint(path, NULL, 2, 6);
+        CGPathAddLineToPoint(path, NULL, 6, 9);
+        CGPathMoveToPoint(path, NULL, 18, 3);
+        CGPathAddLineToPoint(path, NULL, 22, 6);
+        CGPathAddLineToPoint(path, NULL, 18, 9);
+        fill = NO;
+    } else if ([builtin isEqualToString:@"resize-v"]) {
+        CGPathMoveToPoint(path, NULL, 6, 2);
+        CGPathAddLineToPoint(path, NULL, 6, 22);
+        CGPathMoveToPoint(path, NULL, 3, 6);
+        CGPathAddLineToPoint(path, NULL, 6, 2);
+        CGPathAddLineToPoint(path, NULL, 9, 6);
+        CGPathMoveToPoint(path, NULL, 3, 18);
+        CGPathAddLineToPoint(path, NULL, 6, 22);
+        CGPathAddLineToPoint(path, NULL, 9, 18);
+        fill = NO;
+    } else if ([builtin isEqualToString:@"hand"]) {
+        CGPathAddRoundedRect(path, NULL, CGRectMake(8.2, 2.0, 3.6, 12.0), 1.8, 1.8);
+        CGPathAddRoundedRect(path, NULL, CGRectMake(4.5, 7.5, 11.5, 10.5), 3.2, 3.2);
+        fill = YES;
+    } else {
+        CGPathMoveToPoint(path, NULL, 1.0, 1.0);
+        CGPathAddLineToPoint(path, NULL, 1.0, 18.5);
+        CGPathAddLineToPoint(path, NULL, 6.0, 13.5);
+        CGPathAddLineToPoint(path, NULL, 9.0, 21.0);
+        CGPathAddLineToPoint(path, NULL, 12.0, 19.7);
+        CGPathAddLineToPoint(path, NULL, 9.1, 12.3);
+        CGPathAddLineToPoint(path, NULL, 15.5, 12.3);
+        CGPathCloseSubpath(path);
+        fill = YES;
+    }
+
+    if (fill) {
+        CGContextAddPath(ctx, path);
+        CGContextSetFillColorWithColor(ctx, CGColorGetConstantColor(kCGColorWhite));
+        CGContextFillPath(ctx);
+        CGContextAddPath(ctx, path);
+        CGContextSetLineWidth(ctx, 1.4);
+        CGContextSetStrokeColorWithColor(ctx, CGColorGetConstantColor(kCGColorBlack));
+        CGContextStrokePath(ctx);
+    } else {
+        CGContextAddPath(ctx, path);
+        CGContextSetLineWidth(ctx, 3.6);
+        CGContextSetStrokeColorWithColor(ctx, CGColorGetConstantColor(kCGColorWhite));
+        CGContextStrokePath(ctx);
+        CGContextAddPath(ctx, path);
+        CGContextSetLineWidth(ctx, 1.4);
+        CGContextSetStrokeColorWithColor(ctx, CGColorGetConstantColor(kCGColorBlack));
+        CGContextStrokePath(ctx);
+    }
     CGPathRelease(path);
     CGImageRef img = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
@@ -702,20 +781,76 @@ static CGImageRef M1CreateCursorArrowImage(void) {
 
 - (CALayer *)ensureCursorLayer {
     if (self.cursorLayer) return self.cursorLayer;
+    CGFloat w = 0, h = 0, hx = 0, hy = 0;
+    M1CursorBuiltinGeometry(@"arrow", &w, &h, &hx, &hy);
     CALayer *l = [CALayer layer];
-    l.bounds = CGRectMake(0, 0, kM1CursorArrowW, kM1CursorArrowH);
-    l.anchorPoint = CGPointMake(0, 1);   // 左上角 = 热点（箭头尖）
+    l.bounds = CGRectMake(0, 0, w, h);
+    l.anchorPoint = CGPointMake(0, 1);   // 左上角对齐 position（再按热点偏移）
     l.contentsScale = 2.0;
-    CGImageRef img = M1CreateCursorArrowImage();
-    if (img) {
-        l.contents = (__bridge id)img;
-        CGImageRelease(img);
-    }
+    l.contentsGravity = kCAGravityResize;
     l.hidden = YES;
     l.zPosition = 20;
     [self.layer addSublayer:l];
     self.cursorLayer = l;
+    self.cursorShapeName = @"arrow";
+    self.cursorShapeHotspot = CGPointMake(hx, hy);
+    CGImageRef img = M1CreateCursorShapeImage(@"arrow");
+    if (img) {
+        l.contents = (__bridge id)img;
+        CGImageRelease(img);
+    }
     return l;
+}
+
+- (void)installBuiltinCursorShape:(NSString *)builtin {
+    if (!self.cursorLayer) return;
+    NSString *name = M1CursorBuiltinKnown(builtin) ? builtin : @"arrow";
+    CGImageRef img = M1CreateCursorShapeImage(name);
+    if (!img) return;
+    CGFloat w = 0, h = 0, hx = 0, hy = 0;
+    M1CursorBuiltinGeometry(name, &w, &h, &hx, &hy);
+    self.cursorLayer.bounds = CGRectMake(0, 0, w, h);
+    self.cursorLayer.contents = (__bridge id)img;
+    CGImageRelease(img);
+    self.cursorShapeName = name;
+    self.cursorShapeHotspot = CGPointMake(hx, hy);
+}
+
+- (void)updateCursorShapeWithBuiltin:(NSString *)builtin {
+    if (![NSThread isMainThread]) {
+        NSString *name = [builtin copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self updateCursorShapeWithBuiltin:name];
+        });
+        return;
+    }
+    [self ensureCursorLayer];
+    [self installBuiltinCursorShape:builtin];
+    self.cursorShapeApps += 1;
+    [self positionCursorLayer];
+}
+
+- (void)updateCursorShapeWithPNGData:(NSData *)pngData hotspot:(CGPoint)hotspot {
+    if (![NSThread isMainThread]) {
+        NSData *data = [pngData copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self updateCursorShapeWithPNGData:data hotspot:hotspot];
+        });
+        return;
+    }
+    NSImage *image = [[NSImage alloc] initWithData:pngData];
+    CGImageRef cg = image ? [image CGImageForProposedRect:NULL context:NULL hints:NULL] : NULL;
+    if (!cg) return;
+    CGFloat w = image.size.width, h = image.size.height;
+    if (w <= 0 || h <= 0 || w > 128 || h > 128) return;
+    [self ensureCursorLayer];
+    self.cursorLayer.bounds = CGRectMake(0, 0, w, h);
+    self.cursorLayer.contents = (__bridge id)cg;
+    self.cursorShapeName = @"png";
+    self.cursorShapeHotspot = CGPointMake(MIN(MAX(hotspot.x, 0.0), w - 1.0),
+                                          MIN(MAX(hotspot.y, 0.0), h - 1.0));
+    self.cursorShapeApps += 1;
+    [self positionCursorLayer];
 }
 
 - (void)positionCursorLayer {
@@ -724,9 +859,11 @@ static CGImageRef M1CreateCursorArrowImage(void) {
     CGFloat x = rect.origin.x + self.cursorLastPoint.x * rect.size.width;
     // 协议 y 从画面顶部起算；视图坐标从底部起算。
     CGFloat yTop = rect.origin.y + rect.size.height * (1.0 - self.cursorLastPoint.y);
+    // 图层锚点 (0,1) 对齐的是左上角；热点在形状内 (hx,hy)，因此左上角 = 光标点 − 热点。
+    CGPoint hotspot = self.cursorShapeHotspot;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    self.cursorLayer.position = CGPointMake(x, yTop);
+    self.cursorLayer.position = CGPointMake(x - hotspot.x, yTop + hotspot.y);
     [CATransaction commit];
 }
 

@@ -850,6 +850,9 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
     printf("serve: 光标位置包 sent=%llu fail=%llu\n",
            host.cursorPacketsSent, host.cursorSendFailures);
     NSDictionary *ctlDiag = [host controlDiagnostics];
+    printf("serve: 光标形状 sent=%ld（SPI=%s）\n",
+           (long)[ctlDiag[@"cursorShapesSent"] integerValue],
+           [ctlDiag[@"cursorSPI"] boolValue] ? "可用" : "不可用，内置表");
     {
         NSMutableArray *parts = [NSMutableArray array];
         for (NSString *k in ctlDiag.allKeys) [parts addObject:[NSString stringWithFormat:@"%@=%@", k, ctlDiag[k]]];
@@ -864,6 +867,8 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
             @"inputOK": @(injectOK), @"inputFail": @(injectFail),
             @"cursorSent": @(host.cursorPacketsSent),
             @"cursorSendFailures": @(host.cursorSendFailures),
+            @"cursorShapesSent": ctlDiag[@"cursorShapesSent"] ?: @0,
+            @"cursorSPI": ctlDiag[@"cursorSPI"] ?: @0,
             @"maxControlGapMs": @(host.maxControlGapMs),
             @"maxGapAtOffsetMs": @(host.maxGapAtOffsetMs),
             @"c09": c09,

@@ -85,6 +85,9 @@ static NSString *M1ArchName(void) {
     atomic_uint_fast64_t _sessionUpdatesSent;
     atomic_uint_fast64_t _sessionUpdatesApplied;
     _Atomic int64_t _nextUpdateID;
+    atomic_uint_fast64_t _cursorShapesSent;
+    atomic_uint_fast64_t _cursorShapesReceived;
+    atomic_uint_fast64_t _cursorShapesRejected;
 }
 @property (nonatomic, strong) M1ControlChannel *channel;
 @property (nonatomic, strong) M1ControlSessionConfig *config;
@@ -143,6 +146,9 @@ static NSString *M1ArchName(void) {
         atomic_init(&_sessionUpdatesSent, 0);
         atomic_init(&_sessionUpdatesApplied, 0);
         atomic_init(&_nextUpdateID, 0);
+        atomic_init(&_cursorShapesSent, 0);
+        atomic_init(&_cursorShapesReceived, 0);
+        atomic_init(&_cursorShapesRejected, 0);
         _inputLimiter = [[P1InputRateLimiter alloc] initWithEventsPerSecond:P1InputMaxEventsPerSecond];
         channel.delegate = self;
     }
@@ -264,6 +270,7 @@ static NSString *M1ArchName(void) {
     else if ([type isEqualToString:@"session-update"])        [self handleSessionUpdate:message];
     else if ([type isEqualToString:@"session-update-result"]) [self handleSessionUpdateResult:message];
     else if ([type isEqualToString:@"feature-status"])        [self handleFeatureStatus:message];
+    else if ([type isEqualToString:@"cursor-shape"])         [self handleCursorShape:message];
     else if ([type isEqualToString:@"bye"] || [type isEqualToString:@"session-error"]) {
         self.closed = YES;
         [self stopHeartbeat];
@@ -512,6 +519,79 @@ static NSString *M1ArchName(void) {
             @selector(controlSession:didReceiveFeatureStatus:state:detail:)]) {
         [self.delegate controlSession:self didReceiveFeatureStatus:feature
                                 state:state detail:detail];
+    }
+}
+
+#pragma mark - 光标形状（PROTOCOL §4.2）
+
+- (NSUInteger)cursorShapesSent     { return (NSUInteger)atomic_load(&_cursorShapesSent); }
+- (NSUInteger)cursorShapesReceived { return (NSUInteger)atomic_load(&_cursorShapesReceived); }
+- (NSUInteger)cursorShapesRejected { return (NSUInteger)atomic_load(&_cursorShapesRejected); }
+
+- (BOOL)sendCursorShape:(NSDictionary *)shape error:(NSError **)error {
+    if (error) *error = nil;
+    if (self.role != M1ControlRoleHost) {
+        if (error) *error = M1SessErr(M1ControlSessionErrorProtocol,
+                                      @"只有 Host 上报光标形状");
+        return NO;
+    }
+    if (self.closed || self.stateMachine.state != P1SessionStateStreaming) {
+        if (error) *error = M1SessErr(M1ControlSessionErrorInvalidState,
+                                      @"会话未处于 STREAMING，cursor-shape 未发送");
+        return NO;
+    }
+    if (![self.enabledFeatures containsObject:M1FeatureCursor]) {
+        if (error) *error = M1SessErr(M1ControlSessionErrorInvalidState,
+                                      @"cursor 未协商启用，cursor-shape 不发");
+        return NO;
+    }
+    NSError *verr = nil;
+    NSDictionary *norm = P1CursorShapeValidate(shape, &verr);
+    if (!norm) {
+        if (error) *error = M1SessErr(M1ControlSessionErrorProtocol,
+                                      verr.localizedDescription ?: @"cursor-shape 字段非法");
+        return NO;
+    }
+    NSMutableDictionary *payload = [@{
+        @"type": @"cursor-shape",
+        @"shapeID": norm[@"shapeID"],
+        @"hotspotX": norm[@"hotspotX"],
+        @"hotspotY": norm[@"hotspotY"],
+    } mutableCopy];
+    if (norm[@"builtin"]) {
+        payload[@"builtin"] = norm[@"builtin"];
+    } else {
+        NSData *png = norm[@"pngData"];
+        payload[@"png"] = [png base64EncodedStringWithOptions:0];
+    }
+    if (![self sendPayload:payload]) {
+        if (error) *error = self.lastError ?: M1SessErr(M1ControlSessionErrorSend,
+                                                        @"cursor-shape 发送失败");
+        return NO;
+    }
+    atomic_fetch_add(&_cursorShapesSent, 1);
+    return YES;
+}
+
+- (void)handleCursorShape:(NSDictionary *)msg {
+    if (self.role != M1ControlRoleClient) {
+        [self failWith:M1SessErr(M1ControlSessionErrorProtocol,
+                                 @"Host 不应收到 cursor-shape")];
+        return;
+    }
+    if (![self.enabledFeatures containsObject:M1FeatureCursor]) {
+        // 未协商的形状属于对端越权/错配：丢弃并计数，不掀会话（G3）。
+        atomic_fetch_add(&_cursorShapesRejected, 1);
+        return;
+    }
+    NSDictionary *norm = P1CursorShapeValidate(msg, NULL);
+    if (!norm) {
+        atomic_fetch_add(&_cursorShapesRejected, 1);
+        return;
+    }
+    atomic_fetch_add(&_cursorShapesReceived, 1);
+    if ([self.delegate respondsToSelector:@selector(controlSession:didReceiveCursorShape:)]) {
+        [self.delegate controlSession:self didReceiveCursorShape:norm];
     }
 }
 

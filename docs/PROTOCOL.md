@@ -181,9 +181,11 @@ Host 保持 `showsCursor=NO`（帧内不烧光标），另发独立位置包；1
 | 12 | seq | 4 | 单调递增，用于去旧/诊断 |
 | 16 | capturedAtUs | 8 | Host 采集时刻（Unix epoch 微秒，同 §4） |
 
-坐标接收方钳到 [0,1]；未知 `displayID` 丢弃并计数。形状走控制消息 `cursor-shape`（§3），全局不分屏；`shape:"builtin"` 时 `builtin` 字段给出箭头/I-beam/手/缩放等基础形状名，客户端按内置表绘制。
+坐标接收方钳到 [0,1]；未知 `displayID` 丢弃并计数。形状走控制消息 `cursor-shape`（§3），全局不分屏；带 `builtin` 字段时给出 arrow/ibeam/hand/resize-h/resize-v 基础形状名，客户端按内置表绘制；带 `png` 字段时按位图绘制。
 
-**实现（M4.1，2026-11-30）**：位置包已落地。Host 100Hz 轮询、移动 ≥0.5 pt / 可见性 / 按键翻转才发，**静止时 200ms 保活**（客户端据此维持叠加层并隐藏本机指针），**会话首包无条件发送**（含初始 `visible=0`）；包走控制优先级队列，避免排在整帧分片后（A-14）。客户端丢弃 `seq` 未前进的乱序/重复包并计数（`cursorStale`）；250ms 无包自动收起叠加层并恢复本机指针。形状通道（`cursor-shape` + 内置表）为 M4.1b，当前统一画箭头。
+**实现（M4.1，2026-11-30）**：位置包已落地。Host 100Hz 轮询、移动 ≥0.5 pt / 可见性 / 按键翻转才发，**静止时 200ms 保活**（客户端据此维持叠加层并隐藏本机指针），**会话首包无条件发送**（含初始 `visible=0`）；包走控制优先级队列，避免排在整帧分片后（A-14）。客户端丢弃 `seq` 未前进的乱序/重复包并计数（`cursorStale`）；250ms 无包自动收起叠加层并恢复本机指针。
+
+**形状（M4.1b，2026-11-30）**：Host 主队列 4Hz 采样 `NSCursor.currentSystemCursor`，变化才发 `cursor-shape`（控制通道，可靠）。载荷字段：`shapeID`（1–64 字符，内置为 `builtin-<name>`）、`hotspotX`/`hotspotY`（0–127，左上原点）、以及 `builtin` 或 `png` 二选一。校验（接收端与发送端同用 `P1CursorShapeValidate`）：内置名 ∈ {arrow, ibeam, hand, resize-h, resize-v}；PNG 必须是 PNG 签名 + IHDR，宽高 ≤128、解码后 ≤64 KiB、热点必须落在图内。畸形/越界消息丢弃并计入 `cursorShapesRejected`，**不按协议违例关闭会话**（G3）。客户端按 `shapeID` 缓存 ≤32 项（FIFO），同 ID 不重存；形状全局不分屏，应用到所有窗口。Host 当前只发内置表；PNG 路径两端已贯通，SPI 可用时无需改协议。
 
 ### 4.2 音频包（v2，C1 datagram，首字节 `A`=0x41）
 

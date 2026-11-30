@@ -70,7 +70,7 @@
 |---|---|---|---|---|---|
 | G1 | 子通道门控 | 音频/剪贴板/光标数据只在已钉死指纹 + STREAMING + `features` 协商成功时收发；失败只发 `feature-status` 降级。**协商与 feature-status 已落地（M4.0，单测 25 项）；光标位置数据面已落地（M4.1），音频/剪贴板未实现** | PROTOCOL §3.3、§6（D-26）；`M1ControlSession.m` | 单测：未协商不收发；越权/畸形状态被拒（`feat-*`） | ◻️（协商+光标已落地，音频/剪贴板待实现） |
 | G2 | 光标位置包校验 | `P` 包 24B、坐标钳 [0,1]、未协商不上报；`seq` 未前进的乱序/重复包丢弃计数；主机 100Hz 上限 | PROTOCOL §4.1（D-27） | 单测：畸形/越界（`cur-*` 12 项）；回环：sent/received 一致、`cursorRejected=0` | ✅（M4.1；未知 `displayID` 由客户端路由丢弃，未单独计数） |
-| G3 | 光标形状防 DoS | `cursor-shape` PNG ≤128×128、≤64 KB、热点界内；解码失败即丢弃；客户端缓存 ≤32 项 | PROTOCOL §3/§6（D-27） | 单测：超限/畸形 PNG/热点越界 | ◻️ |
+| G3 | 光标形状防 DoS | `cursor-shape` PNG ≤128×128、≤64 KB、热点界内；解码失败即丢弃；客户端缓存 ≤32 项 | PROTOCOL §3/§6（D-27） | 单测：超限/畸形 PNG/热点越界 | ✅（M4.1b：`P1CursorShapeValidate` 只查签名+IHDR、热点界内；畸形丢弃计数不掀会话；缓存 32 项 FIFO，单测 19 项） |
 | G4 | 音频包上限 | 单包 ≤1180 B、`codec` 白名单、抖动缓冲硬上限 120 ms、seq 缺口只计数 | PROTOCOL §4.2（D-28） | 单测：超长包/未知 codec/缓冲上限 | ◻️ |
 | G5 | 剪贴板内容边界 | concealed/transient/auto-generated 不同步；≤8 MiB、≤4 条/s；哈希防环；不落盘 | PROTOCOL §4.3（D-29） | 单测 + 真机：密码管理器复制不外流、防环 | ◻️ |
 | G6 | 子通道资源上限 | 每会话 C1/C2 各一条；重试 1s/2s/4s 三次后停；断线即释放 | `docs/M4-DESIGN.md` §3（D-26） | 真机：拔网/重建无句柄累积 | ◻️ |

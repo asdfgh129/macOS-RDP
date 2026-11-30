@@ -4,7 +4,14 @@
 
 格式约定：以日期为版本号构成版本节（`[YYYY-MM-DD]` + 里程碑简述），节内按 **Added / Changed / Fixed / Documentation** 分类，每条附短 commit hash；分类参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，Documentation 用于纯文档提交，本文件自身的维护提交不重复列入。真机结论按 OS 分离记录在 `docs/RESULTS-BY-OS.md`，决策编号见 `docs/DECISIONS.md`。
 
-## [2026-11-30] — 控制面静默判定抽纯函数补单测；A-02 跨机仪器缺陷修复
+## [2026-11-30] — M4.1b 光标形状通道；控制面静默判定抽纯函数补单测；A-02 跨机仪器缺陷修复
+
+### Added
+
+- feat: M4.1b 光标形状通道（FR-10/Q-05）：`ProtocolCodec` 新增 `P1CursorShapeValidate`（builtin 五形状 / PNG 二选一，PNG 只查签名+IHDR、≤128×128、≤64 KiB、热点界内）与 `P1CursorShapeCache`（shapeID 去重、≤32 项 FIFO）；`M1ControlSession` 新增 Host `sendCursorShape:error:`（STREAMING + cursor 启用）与 Client `handleCursorShape:`（畸形/越权丢弃计数不掀会话），delegate `didReceiveCursorShape:`
+- feat: Host 主队列 4Hz 采样 `NSCursor.currentSystemCursor` 分类 arrow/ibeam/hand/resize-h/resize-v，变化才发 `cursor-shape`；非 NSApplication 进程先 `NSApplicationLoad()`（否则标准光标对象为 nil）；自定义光标回退箭头；A-10 SPI 符号探针写入诊断（本机不可见，停在内置表）
+- feat: `M1FrameView` 叠加层支持五内置形状与 PNG 位图，按热点定位（未知回退箭头）；客户端 App 将形状全局应用到所有窗口，晚绑定窗口补发最近形状；诊断 `cursorShapesSent/Received/Rejected`、`cursorShapeCached/Evicted`、`cursorSPI`
+- test: `shape-*` 单测 19 项（内置/未知/双字段/缺字段/空 ID/负热点/上限、PNG 合法/热点越界/超宽/超 64 KiB/坏 base64、缓存去重/FIFO 淘汰）；`stream_session_selftest` 增加真实 QUIC 形状断言（到达且 rejected=0），全量单测 395 项 PASS
 
 ### Fixed
 
@@ -20,7 +27,8 @@
 - docs: Q-01 定稿为 NAT 直连（D-25）：不做打洞/中继/overlay，公网暴露面靠指纹钉死兜住，组网方案列为后续
 - docs: M4 设计冻结：`docs/M4-DESIGN.md`（光标位置/形状通道、音频三连接架构 AAC-ELD、剪贴板可靠流与 concealed 过滤、B4b 移 M5）+ D-26..D-30 决策；PROTOCOL 升 v2-draft（§1 三连接/ALPN、§3.3 特性协商、§4.1–4.3 光标/音频/剪贴板包、§6 安全增项）；DESIGN 增 NFR-09..13、关闭 Q-02/Q-03/Q-05..Q-09；SECURITY-CHECKLIST 增 G 组（◻️ 待实现）
 - docs: M4-DESIGN §11 记录 M4.0 进度：协商已落地，C1/C2 多连接冒烟因 `M1QuicTransport` 单 `acceptedConnection` 待 M4.2 扩连接表（A-15/R-2）
-- docs: M4-DESIGN §11 / PROTOCOL §4.1 / DESIGN 里程碑 / SECURITY-CHECKLIST G1-G2 记录 M4.1 光标位置通道落地（保活、首包、优先队列、乱序丢弃），形状通道留 M4.1b
+- docs: M4-DESIGN §11 / PROTOCOL §4.1 / DESIGN 里程碑 / SECURITY-CHECKLIST G1-G2 记录 M4.1 光标位置通道落地（保活、首包、优先队列、乱序丢弃）
+- docs: M4-DESIGN §4.2/§11、PROTOCOL §4.1、SECURITY-CHECKLIST G3 记录 M4.1b 形状通道（校验边界、缓存、热点表、A-10 SPI 探针结论与 NSApplicationLoad 前提）
 
 ### Added
 

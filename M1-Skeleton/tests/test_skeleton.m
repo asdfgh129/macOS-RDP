@@ -1610,6 +1610,90 @@ static void TestCursorCodec(void) {
        err.code == P1ProtocolErrorBadVersion, "cur-reject-version");
 }
 
+#pragma mark - 光标形状（M4.1b，PROTOCOL §4.2）
+
+// 只构造签名 + IHDR（校验器不完整解码 PNG，DoS 防线正需要这样）。
+static NSData *M1TestPNG(uint32_t w, uint32_t h, NSUInteger padTo) {
+    NSMutableData *d = [NSMutableData dataWithLength:MAX((NSUInteger)24, padTo)];
+    uint8_t *b = d.mutableBytes;
+    const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    memcpy(b, sig, 8);
+    b[11] = 13;                       // IHDR 长度
+    memcpy(b + 12, "IHDR", 4);
+    b[16] = (uint8_t)(w >> 24); b[17] = (uint8_t)(w >> 16);
+    b[18] = (uint8_t)(w >> 8);  b[19] = (uint8_t)w;
+    b[20] = (uint8_t)(h >> 24); b[21] = (uint8_t)(h >> 16);
+    b[22] = (uint8_t)(h >> 8);  b[23] = (uint8_t)h;
+    return d;
+}
+
+static void TestCursorShape(void) {
+    printf("=== cursor shape ===\n");
+    NSError *err = nil;
+    NSDictionary *norm = P1CursorShapeValidate(@{ @"shapeID": @"builtin-arrow",
+                                                   @"hotspotX": @1, @"hotspotY": @1,
+                                                   @"builtin": @"arrow" }, &err);
+    OK(norm && err == nil && [norm[@"builtin"] isEqualToString:@"arrow"] &&
+       [norm[@"hotspotX"] integerValue] == 1, "shape-builtin-ok");
+
+    err = nil;
+    OK(P1CursorShapeValidate(@{ @"shapeID": @"x", @"hotspotX": @0, @"hotspotY": @0,
+                                @"builtin": @"spinner" }, &err) == nil &&
+       err.code == P1ProtocolErrorBadHeader, "shape-builtin-unknown");
+    OK(P1CursorShapeValidate(@{ @"shapeID": @"x", @"hotspotX": @0, @"hotspotY": @0,
+                                @"builtin": @"arrow", @"png": @"AAAA" }, NULL) == nil,
+       "shape-builtin-and-png");
+    OK(P1CursorShapeValidate(@{ @"shapeID": @"x", @"hotspotX": @0, @"hotspotY": @0 },
+                             NULL) == nil, "shape-neither");
+    OK(P1CursorShapeValidate(@{ @"shapeID": @"", @"hotspotX": @0, @"hotspotY": @0,
+                                @"builtin": @"arrow" }, NULL) == nil, "shape-empty-id");
+    OK(P1CursorShapeValidate(@{ @"shapeID": @"x", @"hotspotX": @-1, @"hotspotY": @0,
+                                @"builtin": @"arrow" }, NULL) == nil, "shape-negative-hotspot");
+    OK(P1CursorShapeValidate(@{ @"shapeID": @"x", @"hotspotX": @128, @"hotspotY": @0,
+                                @"builtin": @"arrow" }, NULL) == nil, "shape-hotspot-cap");
+
+    // PNG：2×2 合法；热点越界、超 128、超 64 KiB、坏 base64 全部拒绝。
+    NSData *small = M1TestPNG(2, 2, 0);
+    NSString *b64 = [small base64EncodedStringWithOptions:0];
+    norm = P1CursorShapeValidate(@{ @"shapeID": @"png-1", @"hotspotX": @1,
+                                    @"hotspotY": @1, @"png": b64 }, NULL);
+    OK(norm && [norm[@"pngData"] isEqualToData:small], "shape-png-ok");
+    OK(P1CursorShapeValidate(@{ @"shapeID": @"png-1", @"hotspotX": @2,
+                                @"hotspotY": @1, @"png": b64 }, NULL) == nil,
+       "shape-png-hotspot-outside");
+    NSData *big = M1TestPNG(129, 2, 0);
+    OK(P1CursorShapeValidate(@{ @"shapeID": @"png-2", @"hotspotX": @0, @"hotspotY": @0,
+                                @"png": [big base64EncodedStringWithOptions:0] },
+                             NULL) == nil, "shape-png-too-wide");
+    NSData *huge = M1TestPNG(1, 1, P1CursorShapeMaxPNGBytes + 1);
+    OK(P1CursorShapeValidate(@{ @"shapeID": @"png-3", @"hotspotX": @0, @"hotspotY": @0,
+                                @"png": [huge base64EncodedStringWithOptions:0] },
+                             NULL) == nil, "shape-png-too-big");
+    OK(P1CursorShapeValidate(@{ @"shapeID": @"png-4", @"hotspotX": @0, @"hotspotY": @0,
+                                @"png": @"@@@not-base64@@@" }, NULL) == nil,
+       "shape-png-bad-base64");
+
+    // 缓存：同 ID 去重；超 32 项 FIFO 淘汰。
+    P1CursorShapeCache *cache = [P1CursorShapeCache new];
+    NSDictionary *s = P1CursorShapeValidate(@{ @"shapeID": @"builtin-arrow",
+                                               @"hotspotX": @1, @"hotspotY": @1,
+                                               @"builtin": @"arrow" }, NULL);
+    OK([cache storeShape:s] == YES && [cache storeShape:s] == NO && cache.count == 1,
+       "shape-cache-dedupe");
+    for (NSUInteger i = 0; i < P1CursorShapeCacheLimit; i++) {
+        NSDictionary *v = P1CursorShapeValidate(
+            @{ @"shapeID": [NSString stringWithFormat:@"id-%lu", (unsigned long)i],
+               @"hotspotX": @0, @"hotspotY": @0, @"builtin": @"hand" }, NULL);
+        [cache storeShape:v];
+    }
+    OK(cache.count == P1CursorShapeCacheLimit && cache.evictions == 1,
+       "shape-cache-evict");
+    OK([cache shapeForID:@"builtin-arrow"] == nil &&
+       [cache shapeForID:[NSString stringWithFormat:@"id-%lu",
+                          (unsigned long)(P1CursorShapeCacheLimit - 1)]] != nil,
+       "shape-cache-fifo-order");
+}
+
 #pragma mark - 窗口布局
 
 @interface FakeWindowLayoutProvider : NSObject <M1WindowLayoutProvider>
@@ -1763,6 +1847,7 @@ int main(void) {
         TestFrameSender();
         TestFrameRepair();
         TestCursorCodec();
+        TestCursorShape();
         TestControlChannel();
         TestControlSessionOverPipe();
         TestControlSessionPairingCode();

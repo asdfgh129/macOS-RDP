@@ -144,6 +144,13 @@ FOUNDATION_EXPORT NSArray<NSString *> *M1FeaturesIntersect(NSArray * _Nullable r
     didReceiveFeatureStatus:(NSString *)feature
                       state:(NSString *)state
                      detail:(nullable NSString *)detail;
+
+// Client 侧：Host 上报光标形状（PROTOCOL §4.2）。
+//   shape 为 P1CursorShapeValidate 归一化后的记录：
+//   {shapeID, hotspotX, hotspotY, builtin 或 pngData}。
+//   畸形/越界消息已在内部丢弃并计数（cursorShapesRejected），不会掀会话。
+- (void)controlSession:(M1ControlSession *)session
+  didReceiveCursorShape:(NSDictionary *)shape;
 @end
 
 @interface M1ControlSession : NSObject <M1ControlChannelDelegate>
@@ -188,6 +195,17 @@ FOUNDATION_EXPORT NSArray<NSString *> *M1FeaturesIntersect(NSArray * _Nullable r
 - (BOOL)sendFeatureStatus:(NSString *)feature
                     state:(NSString *)state
                    detail:(nullable NSString *)detail;
+
+#pragma mark - 光标形状（PROTOCOL §4.2）
+
+// Host：上报光标形状（低频、可靠）。仅 Host、STREAMING、cursor 已协商启用时可发。
+// 传原始载荷（可用 P1CursorShapeValidate 接受的字段，type 可省）；
+// 校验失败或状态不符返回 NO 并写 error。失败只降级，不关闭会话。
+- (BOOL)sendCursorShape:(NSDictionary *)shape error:(NSError * _Nullable * _Nullable)error;
+
+@property (nonatomic, readonly) NSUInteger cursorShapesSent;      // Host 实际发出
+@property (nonatomic, readonly) NSUInteger cursorShapesReceived;  // Client 收到并交付
+@property (nonatomic, readonly) NSUInteger cursorShapesRejected;  // Client 丢弃的畸形/越权形状
 
 #pragma mark - 输入（PROTOCOL §3.1）
 

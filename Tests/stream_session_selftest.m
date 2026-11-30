@@ -117,6 +117,9 @@ int main(int argc, const char *argv[]) {
         CGDirectDisplayID mainID = CGMainDisplayID();
         BOOL haveScreen = mainID != 0 && !CGRectIsEmpty(CGDisplayBounds(mainID));
         if (haveScreen) {
+            // 形状回调必须在采样启动前挂好：Host 形状变化才发，首包在启动 tick 即发出。
+            __block NSDictionary *shapeSeen = nil;
+            client.onCursorShape = ^(NSDictionary *shape) { shapeSeen = shape; };
             if (![host startCursorReportingForDisplayIDs:@[ @(mainID) ]]) {
                 fprintf(stderr, "✗ 协商已启用但光标上报启动失败\n");
                 [host shutdown]; [client shutdown];
@@ -127,7 +130,27 @@ int main(int argc, const char *argv[]) {
                 [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
                                          beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
             }
+            // M4.1b：cursor-shape（内置表）端到端；Host 采样跑主队列，这里泵运行循环。
+            NSDate *shapeDeadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+            while ([shapeDeadline timeIntervalSinceNow] > 0 && shapeSeen == nil) {
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                         beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            }
             [host stopCursorReporting];
+            if (client.session.cursorShapesRejected != 0 || shapeSeen == nil) {
+                fprintf(stderr, "✗ 光标形状未通过：received=%lu rejected=%lu shape=%s\n",
+                        (unsigned long)client.session.cursorShapesReceived,
+                        (unsigned long)client.session.cursorShapesRejected,
+                        shapeSeen ? "有" : "无");
+                [host shutdown]; [client shutdown];
+                return 13;
+            }
+            printf("光标形状：shape=%s hotspot=%s,%s received=%lu rejected=%lu\n",
+                   [shapeSeen[@"shapeID"] UTF8String],
+                   [[shapeSeen[@"hotspotX"] description] UTF8String],
+                   [[shapeSeen[@"hotspotY"] description] UTF8String],
+                   (unsigned long)client.session.cursorShapesReceived,
+                   (unsigned long)client.session.cursorShapesRejected);
             CGEventRef ev = CGEventCreate(NULL);
             CGPoint loc = ev ? CGEventGetLocation(ev) : CGPointZero;
             if (ev) CFRelease(ev);

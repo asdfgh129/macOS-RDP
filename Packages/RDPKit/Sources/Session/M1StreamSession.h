@@ -121,6 +121,13 @@ double M1StreamNowMs(void);
                                                          BOOL visible, BOOL buttonDown,
                                                          uint64_t capturedAtUs);
 
+// M4.1b（FR-10/Q-05）：Host 随推流上报光标形状（cursor-shape 控制消息，形状全局不分屏）。
+// Host 主队列 4Hz 采样 NSCursor 内置表（arrow/ibeam/hand/resize-h/resize-v），变化才发；
+// 私有 CGS SPI 不可用时停在内置表（A-10），自定义光标回退箭头。
+// Client：shape 为归一化记录 {shapeID, hotspotX, hotspotY, builtin 或 pngData}，
+// 在控制交付队列回调；调用方按内置表/PNG 绘制叠加层。
+@property (nonatomic, copy, nullable) void (^onCursorShape)(NSDictionary *shape);
+
 // 控制面诊断快照：datagram 分流 + 链路重传/去重 + 通道解析计数。
 // 控制面静默失效（收不到结果/心跳）时靠它区分「没到」「被扣住」「解析错」。
 - (NSDictionary<NSString *, id> *)controlDiagnostics;
