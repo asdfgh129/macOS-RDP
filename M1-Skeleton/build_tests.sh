@@ -42,3 +42,11 @@ done
   tests/guardian_handshake_test.m -framework Foundation -framework CoreGraphics \
   -o ./guardian_handshake_test
 ./guardian_handshake_test
+
+# 控制面静默判定（M1StreamSession 看门狗）纯函数测试；不建链、不改显示配置。
+"$CLANG" -fobjc-arc -fmodules -O1 -g -mmacosx-version-min=13.0 \
+  -isysroot "$SDKROOT" -I ../Packages/RDPKit/Sources/Session \
+  -Wall -Wno-unused-parameter \
+  tests/liveness_policy_test.m -framework Foundation \
+  -o ./liveness_policy_test
+./liveness_policy_test
