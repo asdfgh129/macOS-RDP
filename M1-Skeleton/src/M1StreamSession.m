@@ -19,6 +19,7 @@
 #import "M1DatagramSink.h"
 #import "M1ControlLink.h"
 #import "M1FrameReceiver.h"
+#import "M1LivenessPolicy.h"
 
 static const uint8_t kMagicControl = 0x43;   // 'C'  M1ControlLink
 static const uint8_t kMagicFrame   = 0x4D;   // 'M'  P1FrameMagic 首字节
@@ -129,14 +130,14 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
     dispatch_source_set_event_handler(t, ^{
         M1StreamNode *s = weakSelf;
         if (!s) return;
-        if (!s.streaming || s.lastControlArrivalMs <= 0) return;
         // 进入 STREAMING 后的建屏/守护进程握手窗口里，控制交付队列会被
         // dispatch_sync(displayTxQueue) 独占 8–10s；定时器本身也排在这条队列上，
         // 真正执行时「会话年龄」可能已超过固定宽限，但最后一条已交付控制消息
         // 仍落在启动窗口内。按最后一条消息的时刻判断，避免误杀（重跑 soak 实测）。
-        if (s.streamStartMs > 0 && s.lastControlArrivalMs - s.streamStartMs < 20000) return;
-        double gapMs = M1StreamNowMs() - s.lastControlArrivalMs;
-        if (gapMs <= 8000) return;
+        double nowMs = M1StreamNowMs();
+        if (!M1LivenessShouldAbort(s.streaming, nowMs, s.streamStartMs,
+                                   s.lastControlArrivalMs, 8000)) return;
+        double gapMs = nowMs - s.lastControlArrivalMs;
         fprintf(stderr, "  [%s] 控制面静默 %.1fs，判定控制链路失效\n",
                 s.isHost ? "host" : "client", gapMs / 1000.0);
         fflush(stderr);
@@ -739,7 +740,17 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
                 self.decodedHeight = (int32_t)CVPixelBufferGetHeight(pb);
                 multi = self->_multiDisplay;
             }
-            if (self.onPixelBuffer) self.onPixelBuffer(displayID, pb, frameSeq, capturedAtUs);
+            // A-02 跨机：帧头的 capturedAtUs 是 host epoch，结算前换算到本机钟，
+            // 否则直方图（不减钟差）会把跨机样本整批丢弃或算错。
+            uint64_t adjustedUs = capturedAtUs;
+            M1ControlSession *ctrl = self.session;
+            if (capturedAtUs > 0 && ctrl && ctrl.role == M1ControlRoleClient &&
+                ctrl.hasClockOffset) {
+                int64_t off = ctrl.clockOffsetUs;   // host epoch − client epoch
+                uint64_t conv = (uint64_t)((int64_t)capturedAtUs - off);
+                if (conv > 0) adjustedUs = conv;
+            }
+            if (self.onPixelBuffer) self.onPixelBuffer(displayID, pb, frameSeq, adjustedUs);
 
             // PNG 编码离开接收/解码线程：实测 6 张同步 PNG 让心跳断了 4.5s。
             BOOL reserve = NO;

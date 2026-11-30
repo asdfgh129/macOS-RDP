@@ -89,7 +89,8 @@ static double M1EncNowMs(void) {
     NSMutableDictionary<NSNumber *, NSNumber *> *_captureUsByPtsMs;   // PTS(ms) → 采集 epoch(us)
 }
 // C 回调转进来的入口，仅在 VT 内部队列执行。
-- (void)handleStatus:(OSStatus)status sampleBuffer:(CMSampleBufferRef)sampleBuffer;
+- (void)handleStatus:(OSStatus)status sampleBuffer:(CMSampleBufferRef)sampleBuffer
+           sourceRef:(void *)sourceRef;
 @end
 
 // VT 编码完成回调。refCon 是 __bridge 的 encoder 指针——stop 已保证排空后才释放。
@@ -100,7 +101,7 @@ static void M1EncoderOutputCallback(void *refCon,
                                     CMSampleBufferRef sampleBuffer) {
     @autoreleasepool {
         M1VideoEncoder *enc = (__bridge M1VideoEncoder *)refCon;
-        [enc handleStatus:status sampleBuffer:sampleBuffer];
+        [enc handleStatus:status sampleBuffer:sampleBuffer sourceRef:sourceFrameRefCon];
     }
 }
 
@@ -279,8 +280,11 @@ static BOOL M1AppendParameterSets(CMFormatDescriptionRef fmt, NSMutableData *out
     }
 
     CFTimeInterval t0 = CACurrentMediaTime();
+    // 帧级透传采集时刻：VT 原样带回 sourceFrameRefCon，
+    // 不依赖 PTS 在 VT 内部可能被量化的键匹配。
+    void *srcRef = (void *)(uintptr_t)capturedAtUs;
     OSStatus st = VTCompressionSessionEncodeFrame(_session, pixelBuffer, pts,
-                                                 kCMTimeInvalid, frameProps, NULL, NULL);
+                                                 kCMTimeInvalid, frameProps, srcRef, NULL);
     if (frameProps) CFRelease(frameProps);
 
     double callMs = (CACurrentMediaTime() - t0) * 1000.0;
@@ -340,7 +344,8 @@ static BOOL M1AppendParameterSets(CMFormatDescriptionRef fmt, NSMutableData *out
 
 #pragma mark - VT 回调（内部队列）
 
-- (void)handleStatus:(OSStatus)status sampleBuffer:(CMSampleBufferRef)sampleBuffer {
+- (void)handleStatus:(OSStatus)status sampleBuffer:(CMSampleBufferRef)sampleBuffer
+           sourceRef:(void *)sourceRef {
     if (status != noErr || !sampleBuffer) {
         atomic_fetch_add(&_encodeFailures, 1);
         if (_onError) {
@@ -393,15 +398,21 @@ static BOOL M1AppendParameterSets(CMFormatDescriptionRef fmt, NSMutableData *out
     frame.encodedAtMs = CACurrentMediaTime() * 1000.0;
     frame.encodeLatencyMs = atomic_load(&_lastEncodeCallMs);
 
-    CMTime outPts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-    if (CMTIME_IS_VALID(outPts) && outPts.timescale > 0) {
-        NSNumber *ptsKey = @(llround(CMTimeGetSeconds(outPts) * 1000.0));
-        NSNumber *capture = nil;
-        @synchronized (self) {
-            capture = _captureUsByPtsMs[ptsKey];
-            [_captureUsByPtsMs removeObjectForKey:ptsKey];
+    uint64_t capFromRef = (uint64_t)(uintptr_t)sourceRef;
+    if (capFromRef > 0) {
+        frame.capturedAtUs = capFromRef;
+    } else {
+        // 兜底：refCon 缺失（理论上不会）时退回 PTS 映射。
+        CMTime outPts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+        if (CMTIME_IS_VALID(outPts) && outPts.timescale > 0) {
+            NSNumber *ptsKey = @(llround(CMTimeGetSeconds(outPts) * 1000.0));
+            NSNumber *capture = nil;
+            @synchronized (self) {
+                capture = _captureUsByPtsMs[ptsKey];
+                [_captureUsByPtsMs removeObjectForKey:ptsKey];
+            }
+            frame.capturedAtUs = capture.unsignedLongLongValue;
         }
-        frame.capturedAtUs = capture.unsignedLongLongValue;
     }
 
     atomic_fetch_add(&_framesEncoded, 1);
