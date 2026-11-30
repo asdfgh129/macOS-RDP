@@ -16,6 +16,8 @@
 ### Documentation
 
 - docs: RESULTS §5.52 补 720p 跨 WAN 四轮（46.5/58.5ms 贴线、0 丢帧）与客户端索引负载污染对照；sntp 交叉校准证实会话内 time-sync offset 误差 ~10ms 级；a02 README 增跑数前置条件
+- docs: A-02/NFR-02 关闭口径定稿（D-24）：低延迟链路 inband p50 判据（720p 39.5ms 达标；1080p 贴线记为已知边界），跨 WAN 只作数量级、不判失败；14×13 1080p 复测转非阻塞
+- docs: Q-01 定稿为 NAT 直连（D-25）：不做打洞/中继/overlay，公网暴露面靠指纹钉死兜住，组网方案列为后续
 
 ### Added
 
