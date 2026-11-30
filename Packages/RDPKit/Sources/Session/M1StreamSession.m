@@ -23,6 +23,7 @@
 
 static const uint8_t kMagicControl = 0x43;   // 'C'  M1ControlLink
 static const uint8_t kMagicFrame   = 0x4D;   // 'M'  P1FrameMagic 首字节
+static const uint8_t kMagicCursor  = 0x50;   // 'P'  光标位置包（M4.1）
 
 double M1StreamNowMs(void) {
     return [[NSDate date] timeIntervalSince1970] * 1000.0;
@@ -75,6 +76,20 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
 // 预算内误判失败（FR-07 实测：换屏 2.2s 后两端心跳同时消失、结果回包丢失）。
 @property (nonatomic, strong) dispatch_queue_t controlDeliveryQueue;
 @property (nonatomic, strong) dispatch_source_t livenessTimer;
+// M4.1 光标上报（Host）：独立 100Hz 定时器，只在会话 STREAMING 且协商启用时开启。
+@property (nonatomic, strong, nullable) dispatch_source_t cursorTimer;
+@property (nonatomic, strong) dispatch_queue_t cursorQueue;
+@property (nonatomic, strong, nullable) NSArray<NSNumber *> *cursorDisplayIDs;
+@property (nonatomic, assign) uint32_t cursorSeq;
+@property (nonatomic, assign) uint32_t cursorLastDisplayID;
+@property (nonatomic, assign) double cursorLastPointX;
+@property (nonatomic, assign) double cursorLastPointY;
+@property (nonatomic, assign) BOOL cursorLastVisible;
+@property (nonatomic, assign) BOOL cursorLastButton;
+@property (nonatomic, assign) double cursorLastSentMs;
+@property (nonatomic, assign) BOOL cursorPrimed;   // 首包无条件发送（含初始不可见）
+// Client：最近应用的光标包 seq（会话内单调）；新一轮接入要清零（Host 每轮从 1 重发）。
+@property (nonatomic, assign) uint32_t cursorLastSeq;
 // 一次接入只通知一次（bye 正常挥手与传输失败可能双双到达）。
 @property (nonatomic, assign) BOOL sessionClosedNotified;
 // 会话收尾时留存最后一轮控制面计数（link/channel 随即拆掉，不能再实时读）。
@@ -101,6 +116,7 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
         _fps = 20;
         _bitrateKbps = 12000;
         _controlArrivals = [NSMutableArray array];
+        _cursorQueue = dispatch_queue_create("m1.stream.cursor", DISPATCH_QUEUE_SERIAL);
         _simState = 0x9E3779B97F4A7C15ull ^ (uint64_t)getpid();
     }
     return self;
@@ -108,6 +124,7 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
 
 - (void)dealloc {
     if (_livenessTimer) dispatch_source_cancel(_livenessTimer);
+    if (_cursorTimer) dispatch_source_cancel(_cursorTimer);
 }
 
 // 控制面静默看门狗：对端每 1s 一条心跳，8s 一条都没到就说明控制面已死
@@ -214,6 +231,7 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
 // 只能在 listener 仍被本轮占用时调用——否则新一轮可能已 attach。
 - (void)endCurrentSession {
     [self stopLivenessWatchdog];
+    [self stopCursorReporting];
     M1ControlSession *session = self.session;
     if (session && session.stateMachine.state != P1SessionStateClosed) {
         [session closeWithReason:@"session-end"];   // 正常挥手，客户端立刻知道结束
@@ -228,11 +246,13 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
 // 控制对象已由 notifySessionClosedOnce / endCurrentSession 拆掉，这里只复位标量。
 - (void)prepareForNextSession {
     [self stopLivenessWatchdog];
+    [self stopCursorReporting];
     self.streaming = NO;
     self.error = nil;
     self.handshakeMs = 0;
     self.streamStartMs = 0;
     self.lastControlArrivalMs = 0;
+    self.cursorLastSeq = 0;
     @synchronized (self.controlArrivals) { [self.controlArrivals removeAllObjects]; }
 }
 
@@ -302,6 +322,7 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
     self.lastControlArrivalMs = 0;
     @synchronized (self.controlArrivals) { [self.controlArrivals removeAllObjects]; }
     self.sessionClosedNotified = NO;
+    self.cursorLastSeq = 0;
 
     M1QuicTransport *t = [[M1QuicTransport alloc] initAsClientToHost:host
                                                                 port:port
@@ -336,6 +357,7 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
     self.streamStartMs = 0;
     self.lastControlArrivalMs = 0;
     @synchronized (self.controlArrivals) { [self.controlArrivals removeAllObjects]; }
+    self.cursorLastSeq = 0;
 
     self.streamConn = conn;
     self.sessionTransport = conn;
@@ -445,6 +467,128 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
     if (self.streamConn) [self.streamConn sendDatagram:held error:NULL];
 }
 
+#pragma mark 光标上报（M4.1，FR-10）
+
+- (BOOL)startCursorReportingForDisplayIDs:(NSArray<NSNumber *> *)displayIDs {
+    if (!self.isHost) return NO;
+    M1ControlSession *sess = self.session;
+    if (!sess || sess.stateMachine.state != P1SessionStateStreaming) return NO;
+    NSArray<NSString *> *enabled = sess.enabledFeatures ?: @[];
+    if (![enabled containsObject:M1FeatureCursor]) {
+        printf("  [光标] 本会话未启用 cursor，不上报位置\n");
+        return NO;
+    }
+    NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
+    for (NSNumber *n in displayIDs) {
+        if ([n isKindOfClass:[NSNumber class]] && n.unsignedIntValue != 0) [ids addObject:n];
+    }
+    if (ids.count == 0) return NO;
+    [self stopCursorReporting];
+    self.cursorDisplayIDs = ids;
+    self.cursorSeq = 0;
+    self.cursorLastDisplayID = 0;
+    self.cursorLastVisible = NO;
+    self.cursorLastButton = NO;
+    self.cursorLastSentMs = 0;
+    self.cursorPrimed = NO;
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.cursorQueue);
+    self.cursorTimer = t;
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 0),
+                              10ull * NSEC_PER_MSEC, 2ull * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(t, ^{ [weakSelf cursorReportTick]; });
+    dispatch_resume(t);
+    printf("  [光标] 开始上报 %lu 块屏（100Hz 轮询 / 0.5pt 阈值 / 200ms 保活）\n",
+           (unsigned long)ids.count);
+    return YES;
+}
+
+- (void)stopCursorReporting {
+    dispatch_source_t t = self.cursorTimer;
+    if (!t) return;
+    self.cursorTimer = nil;
+    self.cursorDisplayIDs = nil;
+    dispatch_source_cancel(t);
+}
+
+// 与 M1InputInjector 同一坐标约定：CGEvent 位置与 CGDisplayBounds 都在全局 Quartz
+// 显示空间（原点在主屏左上），归一化后即为协议用的 [0,1]，不要再翻 y。
+- (void)cursorReportTick {
+    if (!self.isHost || !self.streaming) { [self stopCursorReporting]; return; }
+    M1ControlSession *sess = self.session;
+    if (!sess || sess.stateMachine.state != P1SessionStateStreaming) {
+        [self stopCursorReporting];
+        return;
+    }
+    NSArray<NSNumber *> *ids = self.cursorDisplayIDs;
+    if (ids.count == 0) return;
+
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return;
+    CGPoint p = CGEventGetLocation(ev);
+    CFRelease(ev);
+    BOOL button = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,
+                                           kCGMouseButtonLeft);
+
+    uint32_t did = 0;
+    CGRect bounds = CGRectZero;
+    for (NSNumber *n in ids) {
+        CGRect b = CGDisplayBounds((CGDirectDisplayID)n.unsignedIntValue);
+        if (!CGRectIsEmpty(b) && CGRectContainsPoint(b, p)) {
+            did = n.unsignedIntValue;
+            bounds = b;
+            break;
+        }
+    }
+    BOOL visible = did != 0;
+    double nx = 0, ny = 0;
+    if (visible && bounds.size.width > 0 && bounds.size.height > 0) {
+        nx = (p.x - bounds.origin.x) / bounds.size.width;
+        ny = (p.y - bounds.origin.y) / bounds.size.height;
+        nx = nx < 0 ? 0 : (nx > 1 ? 1 : nx);
+        ny = ny < 0 ? 0 : (ny > 1 ? 1 : ny);
+    }
+
+    double now = M1StreamNowMs();
+    BOOL stateChanged = visible != self.cursorLastVisible ||
+                        button != self.cursorLastButton ||
+                        did != self.cursorLastDisplayID;
+    BOOL moved = visible && (fabs(p.x - self.cursorLastPointX) >= 0.5 ||
+                             fabs(p.y - self.cursorLastPointY) >= 0.5);
+    // 静止时 200ms 保活：客户端按「250ms 内有包」维持叠加层并隐藏本机指针，
+    // 主机光标不动不等于光标消失。
+    BOOL keepalive = visible && (now - self.cursorLastSentMs >= 200.0);
+    if (!stateChanged && !moved && !keepalive && self.cursorPrimed) return;
+
+    P1CursorPacket pkt = {0};
+    pkt.flags = (visible ? P1CursorFlagVisible : 0) |
+                (button ? P1CursorFlagButtonDown : 0);
+    pkt.displayID = did;
+    pkt.x = P1CursorCoordinateToWire(nx);
+    pkt.y = P1CursorCoordinateToWire(ny);
+    pkt.seq = self.cursorSeq + 1;
+    pkt.capturedAtUs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000000.0);
+    // 光标包走优先队列（与心跳同路）：排在整帧分片后面时，视频突发会让
+    // 光标明显滞后（A-14）。100Hz × 24B 对带宽的影响可忽略。
+    NSError *err = nil;
+    M1QuicTransport *conn = self.streamConn;
+    if (conn && [conn sendPriorityDatagram:P1PackCursorPacket(pkt) error:&err]) {
+        self.cursorSeq = pkt.seq;
+        self.cursorPacketsSent += 1;
+        self.cursorPrimed = YES;
+    } else {
+        self.cursorSendFailures += 1;
+    }
+    self.cursorLastDisplayID = did;
+    self.cursorLastVisible = visible;
+    self.cursorLastButton = button;
+    self.cursorLastPointX = p.x;
+    self.cursorLastPointY = p.y;
+    self.cursorLastSentMs = now;
+}
+
+- (void)onCursorDatagram:(NSData *)datagram { (void)datagram; }
+
 #pragma mark 传输回调
 
 - (void)quicTransportDidBecomeReady:(M1QuicTransport *)transport {
@@ -504,6 +648,11 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
         [self onFrameDatagram:datagram];
         return;
     }
+    if (magic == kMagicCursor) {
+        self.cursorDatagrams += 1;
+        [self onCursorDatagram:datagram];
+        return;
+    }
     self.unroutedDatagrams += 1;
 }
 
@@ -555,7 +704,12 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
     NSMutableDictionary *d = [[link diagnostics] mutableCopy];
     d[@"dgramControl"] = @(self.controlDatagrams);
     d[@"dgramFrame"] = @(self.frameDatagrams);
+    d[@"dgramCursor"] = @(self.cursorDatagrams);
     d[@"dgramUnrouted"] = @(self.unroutedDatagrams);
+    d[@"cursorRejected"] = @(self.cursorRejected);
+    d[@"cursorStale"] = @(self.cursorStale);
+    d[@"cursorSent"] = @(self.cursorPacketsSent);
+    d[@"cursorSendFailures"] = @(self.cursorSendFailures);
     M1ControlChannel *ch = self.channel;
     d[@"chanSent"] = @(ch.sentCount);
     d[@"chanReceived"] = @(ch.receivedCount);
@@ -573,6 +727,7 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
         self.streaming = NO;
         self.lastControlArrivalMs = 0;
         [self stopLivenessWatchdog];
+        [self stopCursorReporting];
         [self notifySessionClosedOnce];
     }
 }
@@ -669,6 +824,7 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
 
 - (void)shutdown {
     [self stopLivenessWatchdog];
+    [self stopCursorReporting];
     [self.session closeWithReason:@"session-done"];
     [NSThread sleepForTimeInterval:0.25];   // 让 bye 真的出去
     [self.streamConn cancel];
@@ -856,6 +1012,28 @@ static BOOL M1SavePixelBufferPNG(CVPixelBufferRef pb, NSString *path) {
             }
         }
     });
+}
+
+- (void)onCursorDatagram:(NSData *)datagram {
+    P1CursorPacket pkt;
+    if (!P1UnpackCursorPacket(datagram, &pkt, NULL)) {
+        self.cursorRejected += 1;
+        return;
+    }
+    // 位置包是绝对值：seq 没前进说明乱序/重复，直接丢弃以免叠加层倒退。
+    if (self.cursorLastSeq != 0 && (int32_t)(pkt.seq - self.cursorLastSeq) <= 0) {
+        self.cursorStale += 1;
+        return;
+    }
+    self.cursorLastSeq = pkt.seq;
+    if (self.onCursorEvent) {
+        self.onCursorEvent(pkt.displayID,
+                           P1CursorCoordinateFromWire(pkt.x),
+                           P1CursorCoordinateFromWire(pkt.y),
+                           (pkt.flags & P1CursorFlagVisible) != 0,
+                           (pkt.flags & P1CursorFlagButtonDown) != 0,
+                           pkt.capturedAtUs);
+    }
 }
 
 @end

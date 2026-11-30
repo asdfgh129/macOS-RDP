@@ -83,6 +83,37 @@ NSDictionary * _Nullable P1DecodeControlMessage(NSData *jsonBytes, NSError * _Nu
 NSData *P1PackFrameHeader(P1FrameHeader header);
 BOOL P1UnpackFrameHeader(NSData *data, P1FrameHeader *out, NSError * _Nullable * _Nullable error);
 
+#pragma mark - 光标通道（v2-draft，PROTOCOL.md §4.1）
+
+// 光标位置包：与帧分片共用 C0 datagram，按首字节 0x50 'P' 分流。
+// 主机在推流端只报「位置 + 可见 + 按键」，形状走 cursor-shape 控制消息（M4.1b）。
+// 坐标是该屏 Quartz bounds 内的归一化值 ×65535（与 input 事件的 0..1 同约定，原点在左上）。
+extern const uint8_t    P1CursorMagic;         // 0x50 'P'
+extern const uint8_t    P1CursorVersion;       // 1
+extern const NSUInteger P1CursorPacketSize;    // 24
+
+typedef NS_OPTIONS(uint8_t, P1CursorFlags) {
+    P1CursorFlagVisible    = 1 << 0,   // bit0：光标应显示（客户端按此隐藏/恢复本机指针）
+    P1CursorFlagButtonDown = 1 << 1,   // bit1：左键按下（客户端画按下态）
+};
+
+typedef struct {
+    uint8_t  flags;
+    uint32_t displayID;
+    uint16_t x;              // 归一化 ×65535
+    uint16_t y;              // 归一化 ×65535
+    uint32_t seq;            // 每包递增，客户端据此丢弃乱序/过期包
+    uint64_t capturedAtUs;   // 主机采集时刻（Unix epoch 微秒），0 = 未知
+} P1CursorPacket;
+
+NSData *P1PackCursorPacket(P1CursorPacket p);
+// 长度不足 24、magic/version 不符即失败；不做 seq 单调性校验（由接收方判断）。
+BOOL P1UnpackCursorPacket(NSData *data, P1CursorPacket *out, NSError * _Nullable * _Nullable error);
+
+// 归一化坐标 ↔ 线格式：两头都 clamp 到 [0,1]，保证 0/1 精确往返。
+uint16_t P1CursorCoordinateToWire(double normalized);
+double   P1CursorCoordinateFromWire(uint16_t wire);
+
 // 把一帧编码数据切成若干分片，每片已带好 26 字节头并返回完整可发送的 NSData。
 // 分片载荷上限 P1FrameMaxPayload，片段数上限 P1FrameMaxFragments。
 NSArray<NSData *> * _Nullable P1FragmentPayload(NSData *payload,

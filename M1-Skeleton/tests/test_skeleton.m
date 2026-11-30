@@ -1558,6 +1558,58 @@ static void TestControlSessionUpdate(void) {
        err.code == M1ControlSessionErrorProtocol, "upd-host-cannot-send");
 }
 
+#pragma mark - 光标位置包（M4.1，PROTOCOL §4.1）
+
+static void TestCursorCodec(void) {
+    printf("=== cursor packet ===\n");
+    P1CursorPacket p = {0};
+    p.flags = P1CursorFlagVisible | P1CursorFlagButtonDown;
+    p.displayID = 0xABCD1234u;
+    p.x = 12345;          // 0x3039
+    p.y = 65535;
+    p.seq = 0xDEADBEEFu;
+    p.capturedAtUs = 0x1122334455667788ull;
+    NSData *d = P1PackCursorPacket(p);
+    OK(d.length == 24, "cur-size");
+    const uint8_t *b = d.bytes;
+    OK(b[0] == 0x50, "cur-magic-byte");
+    // 大端：displayID 4..7、x 8..9
+    OK(b[4] == 0xAB && b[7] == 0x34 && b[8] == 0x30 && b[9] == 0x39, "cur-bigendian");
+
+    P1CursorPacket out = {0};
+    NSError *err = nil;
+    OK(P1UnpackCursorPacket(d, &out, &err) && err == nil, "cur-roundtrip");
+    OK(out.flags == p.flags && out.displayID == p.displayID && out.x == p.x &&
+       out.y == p.y && out.seq == p.seq && out.capturedAtUs == p.capturedAtUs,
+       "cur-roundtrip-fields");
+    OK((out.flags & P1CursorFlagVisible) != 0 && (out.flags & P1CursorFlagButtonDown) != 0,
+       "cur-flags");
+
+    // 归一化换算：0/1 精确往返，越界 clamp（NaN 也落 0）
+    OK(P1CursorCoordinateToWire(0.0) == 0 && P1CursorCoordinateToWire(1.0) == 65535,
+       "cur-coord-ends");
+    OK(P1CursorCoordinateToWire(-0.25) == 0 && P1CursorCoordinateToWire(1.25) == 65535 &&
+       P1CursorCoordinateToWire(NAN) == 0, "cur-coord-clamp");
+    OK(fabs(P1CursorCoordinateFromWire(P1CursorCoordinateToWire(0.5)) - 0.5) < 1e-4,
+       "cur-coord-roundtrip");
+
+    // 长度/magic/版本：拒绝并给出对应错误码
+    err = nil;
+    OK(!P1UnpackCursorPacket([d subdataWithRange:NSMakeRange(0, 23)], &out, &err) &&
+       err.code == P1ProtocolErrorTruncated, "cur-reject-short");
+    uint8_t bad[24] = {0};
+    memcpy(bad, d.bytes, 24);
+    bad[0] = 0x43;
+    err = nil;
+    OK(!P1UnpackCursorPacket([NSData dataWithBytes:bad length:24], &out, &err) &&
+       err.code == P1ProtocolErrorBadMagic, "cur-reject-magic");
+    memcpy(bad, d.bytes, 24);
+    bad[1] = 9;
+    err = nil;
+    OK(!P1UnpackCursorPacket([NSData dataWithBytes:bad length:24], &out, &err) &&
+       err.code == P1ProtocolErrorBadVersion, "cur-reject-version");
+}
+
 #pragma mark - 窗口布局
 
 @interface FakeWindowLayoutProvider : NSObject <M1WindowLayoutProvider>
@@ -1710,6 +1762,7 @@ int main(void) {
         TestInputLogic();
         TestFrameSender();
         TestFrameRepair();
+        TestCursorCodec();
         TestControlChannel();
         TestControlSessionOverPipe();
         TestControlSessionPairingCode();

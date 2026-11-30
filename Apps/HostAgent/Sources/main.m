@@ -151,7 +151,8 @@ static void AgentServeUsage(void) {
         "  --allow-fingerprint 钉死允许接入的客户端证书指纹（NFR-07；成功后写入钥匙串，\n"
         "                     之后启动自动复用；不给且钥匙串为空则任何客户端可接入）。\n"
         "  --forget-pairing 清除钥匙串里保存的客户端指纹并退出。\n"
-        "  --features 声明本机支持的 M4 特性（诊断用；M4.0 只完成协商，数据面尚未启用）。\n"
+        "  --features 声明本机支持的 M4 特性；cursor 已在 M4.1 启用数据面（光标位置上报），\n"
+        "             audio/clipboard 目前只完成协商。\n"
         "  --max-sessions 默认 1（一个客户端一个 agent）；N>1 时每个会话结束即清理并等下一个，0=不限。\n");
 }
 
@@ -781,6 +782,14 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
         }
         refreshRects(streamDisplays);
         @synchronized (lastKeyframeByDisplay) { [lastKeyframeByDisplay removeAllObjects]; }
+        // FR-10（M4.1）：光标位置上报。未协商 cursor 时内部打印跳过；
+        // 会话结束/下次接入由 prepareForNextSession / endCurrentSession 停掉。
+        NSMutableArray<NSNumber *> *cursorIDs = [NSMutableArray array];
+        for (NSDictionary *d in streamDisplays) {
+            NSNumber *didNum = d[@"displayID"];
+            if ([didNum isKindOfClass:[NSNumber class]]) [cursorIDs addObject:didNum];
+        }
+        [host startCursorReportingForDisplayIDs:cursorIDs];
 
         // 客户端可能起管线期间就已离开；上一轮迟到的结束信号也不能把这一轮
         // 瞬间判成结束——先清陈旧信号，再按「是否还在线」决定等真实结束。
@@ -838,6 +847,8 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
     printf("serve: input ok=%lu fail=%lu record=%lu | 控制到达最大间隔=%.1fms (offset %.1fms)\n",
            (unsigned long)injectOK, (unsigned long)injectFail,
            (unsigned long)recorder.postCount, host.maxControlGapMs, host.maxGapAtOffsetMs);
+    printf("serve: 光标位置包 sent=%llu fail=%llu\n",
+           host.cursorPacketsSent, host.cursorSendFailures);
     NSDictionary *ctlDiag = [host controlDiagnostics];
     {
         NSMutableArray *parts = [NSMutableArray array];
@@ -851,6 +862,8 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
             @"framesSent": @(sent), @"fragmentsSent": @(fragments),
             @"framesDroppedBeforeEncoder": @(dropped),
             @"inputOK": @(injectOK), @"inputFail": @(injectFail),
+            @"cursorSent": @(host.cursorPacketsSent),
+            @"cursorSendFailures": @(host.cursorSendFailures),
             @"maxControlGapMs": @(host.maxControlGapMs),
             @"maxGapAtOffsetMs": @(host.maxGapAtOffsetMs),
             @"c09": c09,

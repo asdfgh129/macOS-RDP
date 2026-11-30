@@ -288,6 +288,14 @@ macOS 没有公开 API 从系统层取「当前全局光标图像」（`NSCursor
 - 已落地：`M1ControlSessionConfig.features`（Host=支持集 / Client=请求集）；`capabilities` / `session-start` / `session-ready` 的 `features` 贯通（空集不写字段，线上与 v1 一致）；`M1FeaturesIntersect` 统一交集口径；`feature-status` 收发与委托；CLI `--features`（两端，诊断用，未知名丢弃并告警）；单测 25 项（交集纯函数、协商、越权/畸形状态）。全部 368 项单测 PASS，host-agent/client 构建通过。
 - 待做：C1/C2 多连接冒烟——`M1QuicTransport` 目前 listener 只保留单个 `acceptedConnection`，需先扩成「按 ALPN 归类的会话连接表」才能同时保持三条连接（A-15/R-2，随 M4.2 落地）。
 
+**M4.1 实现进度（2026-11-30，位置通道已完成）**：
+
+- 编解码：`P1CursorPacket`（24B 大端，`P`/ver/flags/reserved/displayID/x/y/seq/capturedAtUs）与归一化换算（clamp [0,1]，NaN→0）落在 `ProtocolCodec`，单测 12 项（往返、字节序、越界钳制、长度/magic/版本拒绝）。
+- Host 上报：`startCursorReportingForDisplayIDs:`（要求 STREAMING 且协商启用 cursor）独立 100Hz 串行定时器；`CGEventGetLocation` + `CGDisplayBounds` 归一化（与 `M1InputInjector` 同一坐标约定）；移动 ≥0.5pt / 可见性 / 按键翻转才发，静止 200ms 保活，首包无条件发送（含初始不可见）；`P` 包走优先队列，不与整帧分片排队（A-14）。会话关闭/换轮/关停自动停表。
+- Client：`'P'` 首字节分流 → `onCursorDatagram:` 解码（seq 未前进的乱序/重复包计入 `cursorStale` 并丢弃）→ `onCursorEvent` 回调；`M1FrameView` 新增独立 CALayer 叠加层（18×24 2x 箭头，视频 layer 之上，不过帧队列）、250ms 无包自动收起、进入视图隐藏本机指针 / 离开、超时、换屏、会话结束恢复（`NSCursor` hide/unhide 成对计数）。
+- 诊断：`dgramCursor`/`cursorRejected`/`cursorStale`/`cursorSent`/`cursorSendFailures`；client 汇总打印 `光标包/应用/超时收起/拒绝/乱序丢`，host 打印 `sent/fail`。回环自检（`Tests/stream_session_selftest.m`）新增真实 QUIC 端到端断言：sent=2 / received=2 / rejected=0、指针在主屏时可见位为真。
+- 未做（M4.1b）：`cursor-shape` 形状通道与内置形状表、私有 SPI 形状探针（A-10）；I-beam/hand 等按形状绘制。当前统一箭头。
+
 排期约束：13/14 到 12-02 20:48 前不可用；WAN 测试依赖 26 可用性。
 
 ---

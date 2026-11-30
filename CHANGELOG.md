@@ -20,9 +20,14 @@
 - docs: Q-01 定稿为 NAT 直连（D-25）：不做打洞/中继/overlay，公网暴露面靠指纹钉死兜住，组网方案列为后续
 - docs: M4 设计冻结：`docs/M4-DESIGN.md`（光标位置/形状通道、音频三连接架构 AAC-ELD、剪贴板可靠流与 concealed 过滤、B4b 移 M5）+ D-26..D-30 决策；PROTOCOL 升 v2-draft（§1 三连接/ALPN、§3.3 特性协商、§4.1–4.3 光标/音频/剪贴板包、§6 安全增项）；DESIGN 增 NFR-09..13、关闭 Q-02/Q-03/Q-05..Q-09；SECURITY-CHECKLIST 增 G 组（◻️ 待实现）
 - docs: M4-DESIGN §11 记录 M4.0 进度：协商已落地，C1/C2 多连接冒烟因 `M1QuicTransport` 单 `acceptedConnection` 待 M4.2 扩连接表（A-15/R-2）
+- docs: M4-DESIGN §11 / PROTOCOL §4.1 / DESIGN 里程碑 / SECURITY-CHECKLIST G1-G2 记录 M4.1 光标位置通道落地（保活、首包、优先队列、乱序丢弃），形状通道留 M4.1b
 
 ### Added
 
+- feat: M4.1 光标位置通道（FR-10）：`ProtocolCodec` 新增 24B `P` 包编解码（`P1CursorPacket`，大端，坐标归一化 ×65535，clamp/NaN 归零）；`M1StreamSession` 按首字节分流 `P`，host 端 `startCursorReportingForDisplayIDs:` 100Hz 轮询（移动 ≥0.5pt / 可见性 / 按键翻转才发，静止 200ms 保活，首包无条件发送，走控制优先队列）；client 解码丢弃 seq 未前进的乱序包并回调 `onCursorEvent`
+- feat: `M1FrameView` 远端光标叠加层（独立 CALayer 箭头，视频 layer 之上不进帧队列）；进入视图隐藏本机指针，250ms 无包 / 离开 / 换屏 / 会话结束恢复；`NSCursor` 隐藏成对计数
+- feat: 两端诊断：`dgramCursor`/`cursorRejected`/`cursorStale`/`cursorSent`/`cursorSendFailures`；client 汇总 `光标包/应用/超时收起/拒绝/乱序丢`，host 汇总 `sent/fail`
+- test: `cur-*` 单测 12 项（往返/字节序/钳制/长度/magic/版本）；`stream_session_selftest` 新增真实 QUIC 端到端光标断言（sent=received=2、`cursorRejected=0`、指针在主屏时可见位为真）
 - feat: M4.0 特性协商骨架：`M1ControlSessionConfig.features` + `capabilities`/`session-start`/`session-ready` 贯通（空集不带字段，v1 线上兼容）、`M1FeaturesIntersect` 统一交集口径、`feature-status` 收发与委托、两端 `--features` 诊断开关；`feat-*` 单测 25 项
 - feat: B4 配对持久化：`M1KeychainPairingStore` 把 TOFU 指纹写入登录钥匙串；client `--fingerprint` 与 host `--allow-fingerprint` 改为首次给定、STREAMING 后自动保存，之后启动自动复用；新增 `--forget-pairing` 清除
 - test: `keychain_store_test` 覆盖保存/跨实例读取/upsert/非法值拒绝/清除幂等，`build_tests.sh` 自动跑（临时 service，测后清理）

@@ -246,10 +246,13 @@ final class DisplayRouter {
     }
 
     /// 换屏后旧 displayID 的绑定必须清掉，否则旧屏迟到帧会往已关闭的窗口上贴。
+    /// 同时收起光标叠加层并恢复本机指针（否则换屏后指针一直不可见）。
     func reset() {
         lock.lock()
+        let all = Array(views.values)
         views.removeAll()
         lock.unlock()
+        for v in all { v.resetCursorOverlay() }
     }
 }
 
@@ -474,6 +477,14 @@ func runConnect() -> Int32 {
     client.onPixelBuffer = { displayID, pb, _, capturedAtUs in
         router.view(for: displayID)?.present(pb, capturedAtUs: capturedAtUs)
     }
+    // FR-10：主机光标位置包（传输收包线程）→ 主线程叠加层。
+    client.onCursorEvent = { displayID, x, y, visible, buttonDown, _ in
+        DispatchQueue.main.async {
+            router.view(for: displayID)?.updateCursor(at: CGPoint(x: x, y: y),
+                                                     visible: visible,
+                                                     buttonDown: buttonDown)
+        }
+    }
     func wireSlot(_ slot: DisplaySlot) {
         slot.view.onInputEvent = { event in
             do {
@@ -654,6 +665,7 @@ func runConnect() -> Int32 {
     app.run()
 
     stopping = true
+    for slot in slots { slot.view.resetCursorOverlay() }
     client.flushFrames()
     client.flushSaves()
 
@@ -700,6 +712,10 @@ func runConnect() -> Int32 {
     }
     let inputSent = slots.reduce(0) { $0 + $1.inputSent }
     let inputFailed = slots.reduce(0) { $0 + $1.inputFailed }
+    let cursorApplied = slots.reduce(0) { $0 + $1.view.cursorEventsApplied }
+    let cursorTimeouts = slots.reduce(0) { $0 + $1.view.cursorOverlayTimeouts }
+    print("client: 光标包=\(client.cursorDatagrams) 应用=\(cursorApplied) "
+          + "超时收起=\(cursorTimeouts) 拒绝=\(client.cursorRejected) 乱序丢=\(client.cursorStale)")
     print("client: 重组完成=\(totalCompleted) 解码=\(totalDecoded) 丢帧=\(totalDropped) "
           + "渲染=\(totalRendered) 渲染丢帧=\(totalRenderDropped)")
     print("client: 上屏 p50=\(maxP50) ms p95=\(maxP95) ms "
@@ -727,6 +743,11 @@ func runConnect() -> Int32 {
         "clockOffsetUs": client.session?.clockOffsetUs ?? 0,
         "timeSyncSamples": client.session?.timeSyncSamples ?? 0,
         "inputSent": inputSent, "inputFailed": inputFailed,
+        "cursorDatagrams": client.cursorDatagrams,
+        "cursorApplied": cursorApplied,
+        "cursorTimeouts": cursorTimeouts,
+        "cursorRejected": client.cursorRejected,
+        "cursorStale": client.cursorStale,
         "reconnects": reconnects,
         "maxControlGapMs": client.maxControlGapMs,
         "savedPNG": client.savedFrames,

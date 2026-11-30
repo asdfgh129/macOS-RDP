@@ -9,7 +9,8 @@
 //  职责边界：
 //    · 本模块只负责「建链 / 会话 / 收发分流 / 重组解码」，不含采集、窗口、
 //      输入注入、独占显示——这些留给各入口按角色装配。
-//    · 控制帧 0x43 'C' → M1ControlLink；帧分片 0x4D 'M' → M1FrameReceiver。
+//    · 控制帧 0x43 'C' → M1ControlLink；帧分片 0x4D 'M' → M1FrameReceiver；
+//      光标位置包 0x50 'P' → onCursorDatagram（M4.1，FR-10）。
 //
 //  线程约定：
 //    · QUIC / 控制回调在传输队列；onFrameDatagram: 由子类转到帧队列，
@@ -100,7 +101,25 @@ double M1StreamNowMs(void);
 // 分流统计
 @property (nonatomic, assign) uint64_t controlDatagrams;
 @property (nonatomic, assign) uint64_t frameDatagrams;
+@property (nonatomic, assign) uint64_t cursorDatagrams;
+@property (nonatomic, assign) uint64_t cursorRejected;   // magic/版本/长度不符（Client 侧）
+@property (nonatomic, assign) uint64_t cursorStale;      // seq 未前进的乱序/重复包（Client 侧）
 @property (nonatomic, assign) uint64_t unroutedDatagrams;
+
+// FR-10（M4.1）：主机光标位置上报（'P' 包，与帧分片共用 C0）。
+// 需先进入 STREAMING 且本会话 enabledFeatures 含 cursor，否则返回 NO。
+// 100Hz 轮询指针，移动 ≥0.5pt / 可见性或按键翻转才发包；静止时 200ms 发一条保活，
+// 客户端据此维持叠加层与「隐藏本机指针」的判据。
+- (BOOL)startCursorReportingForDisplayIDs:(NSArray<NSNumber *> *)displayIDs;
+- (void)stopCursorReporting;
+@property (nonatomic, assign) uint64_t cursorPacketsSent;
+@property (nonatomic, assign) uint64_t cursorSendFailures;
+
+// Client：收到光标位置包（传输收包线程回调；UI 侧需自行切主线程）。
+// x/y 为相对该屏 Quartz bounds 的归一化 [0,1]（原点左上），capturedAtUs 为主机 epoch 微秒。
+@property (nonatomic, copy, nullable) void (^onCursorEvent)(uint32_t displayID, double x, double y,
+                                                         BOOL visible, BOOL buttonDown,
+                                                         uint64_t capturedAtUs);
 
 // 控制面诊断快照：datagram 分流 + 链路重传/去重 + 通道解析计数。
 // 控制面静默失效（收不到结果/心跳）时靠它区分「没到」「被扣住」「解析错」。
@@ -135,6 +154,8 @@ double M1StreamNowMs(void);
 // M1DatagramSink（帧管线出口）；子类覆写 onFrameDatagram 实现收流侧
 - (BOOL)sendDatagram:(NSData *)datagram error:(NSError **)error;
 - (void)onFrameDatagram:(NSData *)datagram;
+// 子类覆写以解码光标位置包；默认丢弃（Host 侧不需要）。
+- (void)onCursorDatagram:(NSData *)datagram;
 - (void)flushSimulatedHeld;
 
 - (NSArray<NSString *> *)stateLog;

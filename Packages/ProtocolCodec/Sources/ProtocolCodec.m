@@ -18,6 +18,10 @@ const NSUInteger P1FrameMaxPayload = 1150;
 // 的关键帧上被证明不够用，见 docs/RESULTS-BY-OS.md §5.8。
 const uint32_t P1FrameMaxFragments = 65535;
 
+const uint8_t    P1CursorMagic = 0x50;         // 'P'
+const uint8_t    P1CursorVersion = 1;
+const NSUInteger P1CursorPacketSize = 24;
+
 static NSError *P1Err(P1ProtocolErrorCode code, NSString *desc) {
     return [NSError errorWithDomain:P1ProtocolErrorDomain
                                code:code
@@ -227,6 +231,60 @@ BOOL P1UnpackFrameHeader(NSData *data, P1FrameHeader *out, NSError **error) {
         return NO;
     }
     if (out) *out = h;
+    return YES;
+}
+
+#pragma mark - 光标通道（v2-draft）
+
+uint16_t P1CursorCoordinateToWire(double normalized) {
+    if (!(normalized > 0)) return 0;          // 同时吸收 NaN
+    if (normalized >= 1.0) return 65535;
+    return (uint16_t)(normalized * 65535.0 + 0.5);
+}
+
+double P1CursorCoordinateFromWire(uint16_t wire) {
+    return (double)wire / 65535.0;
+}
+
+NSData *P1PackCursorPacket(P1CursorPacket p) {
+    // 24B 大端：0 magic | 1 ver | 2 flags | 3 reserved
+    //            | 4..7 displayID | 8..9 x | 10..11 y | 12..15 seq | 16..23 capturedAtUs
+    uint8_t b[24] = {0};
+    b[0] = P1CursorMagic;
+    b[1] = P1CursorVersion;
+    b[2] = p.flags;
+    b[3] = 0;   // reserved，接收端不校验（v2 预留对齐位）
+    P1PutU32(b + 4, p.displayID);
+    P1PutU16(b + 8, p.x);
+    P1PutU16(b + 10, p.y);
+    P1PutU32(b + 12, p.seq);
+    P1PutU64(b + 16, p.capturedAtUs);
+    return [NSData dataWithBytes:b length:P1CursorPacketSize];
+}
+
+BOOL P1UnpackCursorPacket(NSData *data, P1CursorPacket *out, NSError **error) {
+    if (error) *error = nil;
+    if (data.length < P1CursorPacketSize) {
+        if (error) *error = P1Err(P1ProtocolErrorTruncated, @"cursor packet shorter than 24 bytes");
+        return NO;
+    }
+    const uint8_t *b = data.bytes;
+    if (b[0] != P1CursorMagic) {
+        if (error) *error = P1Err(P1ProtocolErrorBadMagic, @"bad cursor magic");
+        return NO;
+    }
+    if (b[1] != P1CursorVersion) {
+        if (error) *error = P1Err(P1ProtocolErrorBadVersion, @"bad cursor version");
+        return NO;
+    }
+    P1CursorPacket p;
+    p.flags = b[2];
+    p.displayID = P1GetU32(b + 4);
+    p.x = P1GetU16(b + 8);
+    p.y = P1GetU16(b + 10);
+    p.seq = P1GetU32(b + 12);
+    p.capturedAtUs = P1GetU64(b + 16);
+    if (out) *out = p;
     return YES;
 }
 

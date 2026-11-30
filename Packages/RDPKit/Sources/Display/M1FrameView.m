@@ -108,6 +108,16 @@ static NSString *M1PrintableCharacters(NSEvent *event) {
 // 输入法组合中的文本（marked text）：只在本端显示提示层，合成完成才以 text 事件上行。
 @property (nonatomic, copy, nullable) NSAttributedString *markedText;
 @property (nonatomic, strong) CATextLayer *markedLayer;
+// FR-10：远端光标叠加层（视频 layer 之上），只在主线程读写。
+@property (nonatomic, strong, nullable) CALayer *cursorLayer;
+@property (nonatomic, strong, nullable) NSTimer *cursorTimer;
+@property (nonatomic, assign) CGPoint cursorLastPoint;      // 最近一次收到包的归一化坐标
+@property (nonatomic, assign) NSTimeInterval cursorLastPacketAt;
+@property (nonatomic, assign) BOOL cursorOverlayVisible;
+@property (nonatomic, assign) BOOL cursorButtonDownState;
+@property (nonatomic, assign) BOOL systemCursorHidden;
+@property (nonatomic, assign) NSUInteger cursorEventsApplied;
+@property (nonatomic, assign) NSUInteger cursorOverlayTimeouts;
 @property (nonatomic, assign, readwrite) double lastRenderMs;
 @property (nonatomic, assign, readwrite) double maxRenderMs;
 @property (nonatomic, assign, readwrite) double warmUpMs;
@@ -329,6 +339,8 @@ static NSString *M1PrintableCharacters(NSEvent *event) {
     for (int i = 0; i < 2; i++) {
         if (_outBuffer[i]) CVPixelBufferRelease(_outBuffer[i]);
     }
+    [_cursorTimer invalidate];
+    [self unhideSystemCursorIfNeeded];
 }
 
 - (CGRect)videoRect {
@@ -433,6 +445,7 @@ static NSString *M1PrintableCharacters(NSEvent *event) {
         printf("[view] mouseEntered win=(%.0f,%.0f)\n", event.locationInWindow.x, event.locationInWindow.y);
     }
     [self.window makeFirstResponder:self];
+    if (self.cursorOverlayVisible) [self hideSystemCursorIfNeeded];
     [self emitMouse:event button:@"left" action:@"move"];
 }
 
@@ -649,8 +662,165 @@ static NSString *M1PrintableCharacters(NSEvent *event) {
     if (self.window) self.markedLayer.contentsScale = self.window.backingScaleFactor;
 }
 
+#pragma mark - FR-10 远端光标叠加层
+
+static const CGFloat kM1CursorArrowW = 18.0;
+static const CGFloat kM1CursorArrowH = 24.0;
+static const NSTimeInterval kM1CursorStaleAfter = 0.25;   // 秒；主机静止也有 200ms 保活包
+
+// 2x 箭头光标：白填充 + 黑描边，深浅背景都看得清。热点在箭头尖（图层左上）。
+static CGImageRef M1CreateCursorArrowImage(void) {
+    size_t w = (size_t)(kM1CursorArrowW * 2), h = (size_t)(kM1CursorArrowH * 2);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, M1ViewSRGBColorSpace(),
+                                             kCGImageAlphaPremultipliedLast);
+    if (!ctx) return NULL;
+    // 翻成「y 向下」再画，图层 contents 才会以左上为原点显示。
+    CGContextTranslateCTM(ctx, 0, h);
+    CGContextScaleCTM(ctx, 2.0, -2.0);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGContextSetLineWidth(ctx, 1.4);
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathMoveToPoint(path, NULL, 1.0, 1.0);
+    CGPathAddLineToPoint(path, NULL, 1.0, 18.5);
+    CGPathAddLineToPoint(path, NULL, 6.0, 13.5);
+    CGPathAddLineToPoint(path, NULL, 9.0, 21.0);
+    CGPathAddLineToPoint(path, NULL, 12.0, 19.7);
+    CGPathAddLineToPoint(path, NULL, 9.1, 12.3);
+    CGPathAddLineToPoint(path, NULL, 15.5, 12.3);
+    CGPathCloseSubpath(path);
+    CGContextAddPath(ctx, path);
+    CGContextSetFillColorWithColor(ctx, CGColorGetConstantColor(kCGColorWhite));
+    CGContextFillPath(ctx);
+    CGContextAddPath(ctx, path);
+    CGContextSetStrokeColorWithColor(ctx, CGColorGetConstantColor(kCGColorBlack));
+    CGContextStrokePath(ctx);
+    CGPathRelease(path);
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return img;
+}
+
+- (CALayer *)ensureCursorLayer {
+    if (self.cursorLayer) return self.cursorLayer;
+    CALayer *l = [CALayer layer];
+    l.bounds = CGRectMake(0, 0, kM1CursorArrowW, kM1CursorArrowH);
+    l.anchorPoint = CGPointMake(0, 1);   // 左上角 = 热点（箭头尖）
+    l.contentsScale = 2.0;
+    CGImageRef img = M1CreateCursorArrowImage();
+    if (img) {
+        l.contents = (__bridge id)img;
+        CGImageRelease(img);
+    }
+    l.hidden = YES;
+    l.zPosition = 20;
+    [self.layer addSublayer:l];
+    self.cursorLayer = l;
+    return l;
+}
+
+- (void)positionCursorLayer {
+    CGRect rect = self.videoRect;
+    if (rect.size.width <= 0 || rect.size.height <= 0) return;
+    CGFloat x = rect.origin.x + self.cursorLastPoint.x * rect.size.width;
+    // 协议 y 从画面顶部起算；视图坐标从底部起算。
+    CGFloat yTop = rect.origin.y + rect.size.height * (1.0 - self.cursorLastPoint.y);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.cursorLayer.position = CGPointMake(x, yTop);
+    [CATransaction commit];
+}
+
+- (BOOL)pointerInsideView {
+    NSWindow *win = self.window;
+    if (!win) return NO;
+    NSPoint p = [self convertPoint:win.mouseLocationOutsideOfEventStream fromView:nil];
+    return NSPointInRect(p, self.bounds);
+}
+
+- (void)hideSystemCursorIfNeeded {
+    if (self.systemCursorHidden) return;
+    [NSCursor hide];
+    self.systemCursorHidden = YES;
+}
+
+- (void)unhideSystemCursorIfNeeded {
+    if (!self.systemCursorHidden) return;
+    [NSCursor unhide];
+    self.systemCursorHidden = NO;
+}
+
+- (void)startCursorStaleTimerIfNeeded {
+    if (self.cursorTimer) return;
+    NSTimer *t = [NSTimer timerWithTimeInterval:0.1 target:self
+                                       selector:@selector(cursorStaleTick)
+                                       userInfo:nil repeats:YES];
+    // CommonModes：拖动/菜单跟踪期间也要跑，否则拖窗口时叠加层停摆。
+    [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+    self.cursorTimer = t;
+}
+
+- (void)cursorStaleTick {
+    if (CACurrentMediaTime() - self.cursorLastPacketAt <= kM1CursorStaleAfter) return;
+    if (self.cursorOverlayVisible) self.cursorOverlayTimeouts += 1;
+    self.cursorOverlayVisible = NO;
+    self.cursorLayer.hidden = YES;
+    [self unhideSystemCursorIfNeeded];
+}
+
+- (void)updateCursorAtNormalizedPoint:(CGPoint)point
+                              visible:(BOOL)visible
+                           buttonDown:(BOOL)buttonDown {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self updateCursorAtNormalizedPoint:point visible:visible buttonDown:buttonDown];
+        });
+        return;
+    }
+    self.cursorEventsApplied += 1;
+    self.cursorLastPacketAt = CACurrentMediaTime();
+    [self startCursorStaleTimerIfNeeded];
+    if (!visible) {
+        // 主机指针不在这块屏：叠加层收起，但本机指针的隐藏状态留给
+        // 超时/离开视图恢复（远程画面此刻也没有指针，露出本机会误导）。
+        self.cursorOverlayVisible = NO;
+        self.cursorLayer.hidden = YES;
+        return;
+    }
+    self.cursorLastPoint = CGPointMake(MIN(MAX(point.x, 0.0), 1.0),
+                                       MIN(MAX(point.y, 0.0), 1.0));
+    self.cursorButtonDownState = buttonDown;
+    [self ensureCursorLayer];
+    self.cursorLayer.hidden = NO;
+    self.cursorOverlayVisible = YES;
+    [self positionCursorLayer];
+    if ([self pointerInsideView]) [self hideSystemCursorIfNeeded];
+}
+
+- (void)resetCursorOverlay {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self resetCursorOverlay]; });
+        return;
+    }
+    [self.cursorTimer invalidate];
+    self.cursorTimer = nil;
+    self.cursorOverlayVisible = NO;
+    self.cursorLayer.hidden = YES;
+    [self unhideSystemCursorIfNeeded];
+}
+
+- (void)layout {
+    [super layout];
+    if (self.cursorOverlayVisible) [self positionCursorLayer];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    // 指针离开视图（含黑边）后本机指针必须恢复：此时它才代表真实交互位置。
+    [self unhideSystemCursorIfNeeded];
+}
+
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
+    if (!self.window) [self resetCursorOverlay];
     [self updateMarkedLayer];
 }
 

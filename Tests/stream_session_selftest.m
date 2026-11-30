@@ -8,6 +8,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import "M1QuicTransport.h"
 #import "M1StreamSession.h"
 
@@ -40,6 +41,7 @@ int main(int argc, const char *argv[]) {
         host.identityPath = identity;
         host.identityPass = pass;
         host.localFingerprint = fp;
+        host.features = @[ M1FeatureCursor ];
         host.displayProvider = ^NSArray<NSDictionary *> *(NSDictionary *message, NSError **perr) {
             (void)message; (void)perr;
             return @[@{@"displayID": @8888, @"w": @1280, @"h": @720, @"synthetic": @YES},
@@ -51,13 +53,14 @@ int main(int argc, const char *argv[]) {
         }
         printf("host 监听端口 %u 指纹 %s\n", host.port, fp.UTF8String);
 
-        M1StreamNode *client = [M1StreamNode new];
+        M1StreamClientNode *client = [M1StreamClientNode new];
         // NFR-07：两端握手都要报指纹（host 按 expectedPeerFingerprint 钉死），
         // 客户端不能匿名接入。早期夹具只设了 expectedFingerprint，改加固后
         // 这里一直握手超时——是测试夹具漏配，不是产品回归。
         client.identityPath = identity;
         client.identityPass = pass;
         client.expectedFingerprint = fp;
+        client.features = @[ M1FeatureCursor ];
         if (![client startAsClientTo:@"127.0.0.1" port:host.port timeout:12000 error:&err]) {
             fprintf(stderr, "✗ client 握手: %s\n", err.localizedDescription.UTF8String ?: "unknown");
             [host shutdown];
@@ -94,6 +97,54 @@ int main(int argc, const char *argv[]) {
             return 9;
         }
         printf("多屏 displayID 回传：keyframe-request → %u OK\n", kfDisplayID);
+
+        // M4.1（FR-10）：光标位置包 'P' 端到端。协商启用 cursor 后，
+        // host 按主屏真实 displayID 上报，client 应解码出可见事件且无拒绝包。
+        if (![host.session.enabledFeatures containsObject:M1FeatureCursor] ||
+            ![client.session.enabledFeatures containsObject:M1FeatureCursor]) {
+            fprintf(stderr, "✗ features 协商未启用 cursor\n");
+            [host shutdown]; [client shutdown];
+            return 10;
+        }
+        __block NSUInteger cursorEvents = 0;
+        __block BOOL cursorVisibleSeen = NO;
+        client.onCursorEvent = ^(uint32_t displayID, double x, double y,
+                                 BOOL visible, BOOL buttonDown, uint64_t capturedAtUs) {
+            (void)displayID; (void)x; (void)y; (void)buttonDown; (void)capturedAtUs;
+            cursorEvents += 1;
+            if (visible) cursorVisibleSeen = YES;
+        };
+        CGDirectDisplayID mainID = CGMainDisplayID();
+        BOOL haveScreen = mainID != 0 && !CGRectIsEmpty(CGDisplayBounds(mainID));
+        if (haveScreen) {
+            if (![host startCursorReportingForDisplayIDs:@[ @(mainID) ]]) {
+                fprintf(stderr, "✗ 协商已启用但光标上报启动失败\n");
+                [host shutdown]; [client shutdown];
+                return 11;
+            }
+            NSDate *cursorDeadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+            while ([cursorDeadline timeIntervalSinceNow] > 0 && cursorEvents < 2) {
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                         beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            }
+            [host stopCursorReporting];
+            CGEventRef ev = CGEventCreate(NULL);
+            CGPoint loc = ev ? CGEventGetLocation(ev) : CGPointZero;
+            if (ev) CFRelease(ev);
+            BOOL pointerInMain = CGRectContainsPoint(CGDisplayBounds(mainID), loc);
+            printf("光标包：sent=%llu received=%llu events=%lu rejected=%llu visible=%d%s\n",
+                   host.cursorPacketsSent, client.cursorDatagrams,
+                   (unsigned long)cursorEvents, client.cursorRejected, cursorVisibleSeen,
+                   pointerInMain ? "（指针在主屏）" : "（指针不在主屏，visible 不作断言）");
+            if (cursorEvents == 0 || client.cursorRejected != 0 ||
+                (pointerInMain && !cursorVisibleSeen)) {
+                fprintf(stderr, "✗ 光标包端到端未通过\n");
+                [host shutdown]; [client shutdown];
+                return 12;
+            }
+        } else {
+            printf("光标包：无可用主屏，跳过端到端（协商已启用）\n");
+        }
 
         // A-02 时钟同步探针由客户端进入 STREAMING 后投递到主队列，这里让主队列跑起来。
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];

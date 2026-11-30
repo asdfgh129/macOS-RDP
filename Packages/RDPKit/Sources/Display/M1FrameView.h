@@ -51,6 +51,20 @@ NS_ASSUME_NONNULL_BEGIN
 // 强制同步一次修饰键状态（重连后必须复位，PROTOCOL §3.1）。
 - (void)resetModifierState;
 
+// FR-10（M4.1）：远端光标叠加层。point 为相对画面（videoRect）的归一化坐标，
+// 原点左上、范围 [0,1]，与 input 事件同一约定。叠加层是视频 layer 之上的独立
+// CALayer，不经过帧队列；visible=NO 时收起叠加层并恢复本机指针。
+// 主机光标静止时靠 200ms 保活包维持；超过 250ms 无包自动收起（防残留光标）。
+- (void)updateCursorAtNormalizedPoint:(CGPoint)point
+                              visible:(BOOL)visible
+                           buttonDown:(BOOL)buttonDown
+    NS_SWIFT_NAME(updateCursor(at:visible:buttonDown:));
+// 会话结束/换屏时收起叠加层并恢复本机指针（幂等，主线程调用）。
+- (void)resetCursorOverlay;
+@property (nonatomic, readonly) BOOL cursorOverlayVisible;
+@property (nonatomic, readonly) NSUInteger cursorEventsApplied;
+@property (nonatomic, readonly) NSUInteger cursorOverlayTimeouts;   // 250ms 无包自动收起次数
+
 @property (nonatomic, readonly) CGSize videoSize;       // 最近一帧的像素尺寸
 @property (nonatomic, readonly) CGRect videoRect;        // letterbox 后的画面矩形（视图坐标）
 @property (nonatomic, readonly) NSUInteger framesRendered;
