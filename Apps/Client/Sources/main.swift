@@ -342,14 +342,20 @@ func runConnect() -> Int32 {
     let outdir = arg("--outdir") ?? ""
     let outPath = arg("--out")
 
-    // M4.0：请求启用的特性（诊断用；数据面尚未实现，仅验证协商与降级）。
+    // M4.0：请求启用的特性。FR-11/Q-08：剪贴板默认开启，--no-clipboard 关闭；
+    // cursor/audio 仍由 --features 显式声明。
     let knownFeatures: Set<String> = [M1FeatureCursor, M1FeatureAudio, M1FeatureClipboard]
     let featureArgs = (arg("--features") ?? "")
         .split(whereSeparator: { $0 == "," || $0 == " " }).map(String.init)
-    let requestedFeatures = featureArgs.filter { knownFeatures.contains($0) }
+    var requestedFeatures = featureArgs.filter { knownFeatures.contains($0) }
     let unknownFeatures = featureArgs.filter { !knownFeatures.contains($0) }
     if !unknownFeatures.isEmpty {
         print("⚠ 忽略未知特性：\(unknownFeatures.joined(separator: ", "))")
+    }
+    let clipboardDisabled = CommandLine.arguments.contains("--no-clipboard")
+    requestedFeatures.removeAll { $0 == M1FeatureClipboard }
+    if !clipboardDisabled {
+        requestedFeatures.append(M1FeatureClipboard)
     }
 
     // 多屏：--spec 可重复（也接受逗号分隔），每块屏一个窗口。
@@ -590,6 +596,37 @@ func runConnect() -> Int32 {
     }
     startAudioIfEnabled()
 
+    // M4.3：文本剪贴板（C2）。协商启用后拨 rdp1-clip，本地文本 ↔ 远端文本双向同步；
+    // 200ms 轮询 + 最近 8 条哈希防环；敏感/文件类型不同步，只走 text/plain。
+    var clipboardChannel: M1ClipboardClientChannel?
+    var clipboardMonitor: M1ClipboardMonitor?
+    func startClipboardIfEnabled() {
+        guard (client.session?.enabledFeatures ?? []).contains(M1FeatureClipboard) else {
+            print("剪贴板：本会话未协商 clipboard，跳过")
+            return
+        }
+        clipboardMonitor?.stop()
+        clipboardChannel?.stop()
+        let ch = M1ClipboardClientChannel(node: client)
+        ch.onStateChange = { state, detail in
+            print("剪贴板：\(state)\(detail.map { "（\($0)）" } ?? "")")
+        }
+        let mon = M1ClipboardMonitor()
+        mon.onLocalText = { [weak ch] text in ch?.sendLocalText(text) }
+        mon.onSkipped = { reason in print("剪贴板：本地跳过（\(reason)）") }
+        ch.onRemoteText = { [weak mon] text in _ = mon?.applyRemoteText(text) }
+        do {
+            try ch.start()
+        } catch {
+            print("✗ 剪贴板启动失败：\(error.localizedDescription)（视频继续）")
+            return
+        }
+        clipboardChannel = ch
+        clipboardMonitor = mon
+        mon.start()
+    }
+    startClipboardIfEnabled()
+
     // FR-08：断线自动重连（--reconnect）。检测到会话结束后按 0.5→1→2→4→5s 退避
     // 重连，窗口内恢复就按新屏表重绑窗口继续收流；host 桌面状态保持不变。
     var reconnects = 0
@@ -636,6 +673,7 @@ func runConnect() -> Int32 {
                         router.reset()
                         bindSlots(client.session?.remoteDisplays ?? [], allowShrink: true)
                         startAudioIfEnabled()
+                        startClipboardIfEnabled()
                         print("✓ 重连成功（第 \(reconnects) 次），恢复推流")
                     }
                 }
@@ -647,6 +685,10 @@ func runConnect() -> Int32 {
         DispatchQueue.main.async {
             audioChannel?.stop()
             audioChannel = nil
+            clipboardChannel?.stop()
+            clipboardChannel = nil
+            clipboardMonitor?.stop()
+            clipboardMonitor = nil
             scheduleReconnect()
         }
     }
@@ -818,6 +860,30 @@ func runConnect() -> Int32 {
         audio.stop()
         audioChannel = nil
     }
+    var clipboardSummary: [String: Any] = [:]
+    if let clip = clipboardChannel {
+        clipboardSummary = [
+            "textsSent": clip.textsSent, "textsReceived": clip.textsReceived,
+            "messagesDelivered": clip.messagesDelivered,
+            "messagesReceived": clip.messagesReceived,
+            "sendFailures": clip.sendFailures, "retries": clip.retryAttempts,
+        ]
+        print("client: 剪贴板 文本上行=\(clip.textsSent) 下行=\(clip.textsReceived) "
+              + "已送达=\(clip.messagesDelivered) 发送失败=\(clip.sendFailures) 重拨=\(clip.retryAttempts)")
+        clip.stop()
+        clipboardChannel = nil
+    }
+    if let mon = clipboardMonitor {
+        clipboardSummary["textsDetected"] = mon.textsDetected
+        clipboardSummary["skippedSensitive"] = mon.textsSkippedSensitive
+        clipboardSummary["skippedOversize"] = mon.textsSkippedOversize
+        clipboardSummary["skippedLoop"] = mon.textsSkippedLoop
+        clipboardSummary["remoteApplies"] = mon.remoteApplies
+        print("client: 剪贴板监视 检出=\(mon.textsDetected) 跳敏感=\(mon.textsSkippedSensitive) "
+              + "跳超限=\(mon.textsSkippedOversize) 防环跳过=\(mon.textsSkippedLoop) 写入=\(mon.remoteApplies)")
+        mon.stop()
+        clipboardMonitor = nil
+    }
     if !updateResults.isEmpty {
         let okCount = updateResults.filter { ($0["ok"] as? Bool) == true }.count
         print("client: 换屏请求 \(updateResults.count) 次，成功 \(okCount) 次")
@@ -849,6 +915,7 @@ func runConnect() -> Int32 {
         "displays": perDisplay,
         "control": client.controlDiagnostics(),
         "audio": audioSummary,
+        "clipboard": clipboardSummary,
     ], options: .prettyPrinted) {
         try? data.write(to: URL(fileURLWithPath: outPath))
     }

@@ -531,6 +531,195 @@ BOOL P1UnpackAudioPacket(NSData *datagram, P1AudioPacket *out,
     return YES;
 }
 
+#pragma mark - 剪贴板（v2-draft）
+
+const uint16_t   P1ClipMessageMagic = 0x4342;      // 'CB'
+const uint8_t    P1ClipVersion = 1;
+const NSUInteger P1ClipMessageHeaderSize = 8;
+const NSUInteger P1ClipMaxMessageBytes = 8 * 1024 * 1024;
+const uint8_t    P1ClipChunkMagic = 0x4B;          // 'K'
+const uint8_t    P1ClipChunkVersion = 1;
+const NSUInteger P1ClipChunkHeaderSize = 10;
+const NSUInteger P1ClipAckHeaderSize = 8;
+const NSUInteger P1ClipChunkMaxPayload = 1024;
+const uint16_t   P1ClipMaxFragments = 8192;
+const NSUInteger P1ClipMaxDatagramBytes = 1180;
+
+NSData *P1PackClipMessage(NSData *payload, NSError **error) {
+    if (error) *error = nil;
+    if (![payload isKindOfClass:[NSData class]] || payload.length > P1ClipMaxMessageBytes) {
+        if (error) *error = P1Err(P1ProtocolErrorPayloadTooLarge, @"剪贴板消息超过 8 MiB");
+        return nil;
+    }
+    NSMutableData *d = [NSMutableData dataWithLength:P1ClipMessageHeaderSize + payload.length];
+    uint8_t *b = d.mutableBytes;
+    P1PutU16(b, P1ClipMessageMagic);
+    b[2] = P1ClipVersion;
+    b[3] = 0;   // flags 保留
+    P1PutU32(b + 4, (uint32_t)payload.length);
+    if (payload.length > 0) {
+        memcpy(b + P1ClipMessageHeaderSize, payload.bytes, payload.length);
+    }
+    return d;
+}
+
+BOOL P1UnpackClipMessage(NSData *frame, NSData **payload, NSError **error) {
+    if (error) *error = nil;
+    if (![frame isKindOfClass:[NSData class]] || frame.length < P1ClipMessageHeaderSize) {
+        if (error) *error = P1Err(P1ProtocolErrorTruncated, @"CB 消息不足 8B");
+        return NO;
+    }
+    const uint8_t *b = frame.bytes;
+    if (P1GetU16(b) != P1ClipMessageMagic) {
+        if (error) *error = P1Err(P1ProtocolErrorBadMagic, @"CB 消息 magic 不符");
+        return NO;
+    }
+    if (b[2] != P1ClipVersion) {
+        if (error) *error = P1Err(P1ProtocolErrorBadVersion, @"CB 消息版本不符");
+        return NO;
+    }
+    uint32_t len = P1GetU32(b + 4);
+    if (len > P1ClipMaxMessageBytes) {
+        if (error) *error = P1Err(P1ProtocolErrorPayloadTooLarge, @"CB 载荷超过 8 MiB");
+        return NO;
+    }
+    if (frame.length - P1ClipMessageHeaderSize != len) {
+        if (error) *error = P1Err(P1ProtocolErrorTruncated, @"CB 载荷长度与 payloadLen 不符");
+        return NO;
+    }
+    if (payload) {
+        *payload = [frame subdataWithRange:NSMakeRange(P1ClipMessageHeaderSize, len)];
+    }
+    return YES;
+}
+
+NSData *P1PackClipDataChunk(P1ClipDataChunk c, NSError **error) {
+    if (error) *error = nil;
+    NSData *chunk = c.chunk;
+    if (![chunk isKindOfClass:[NSData class]] || chunk.length == 0) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"剪贴板分片载荷为空");
+        return nil;
+    }
+    if (chunk.length > P1ClipChunkMaxPayload) {
+        if (error) *error = P1Err(P1ProtocolErrorPayloadTooLarge, @"剪贴板分片超过 1024B");
+        return nil;
+    }
+    if (c.fragCount == 0 || c.fragCount > P1ClipMaxFragments) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"剪贴板分片数越界");
+        return nil;
+    }
+    if (c.fragIndex >= c.fragCount) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"fragIndex >= fragCount");
+        return nil;
+    }
+    NSMutableData *d = [NSMutableData dataWithLength:P1ClipChunkHeaderSize + chunk.length];
+    uint8_t *b = d.mutableBytes;
+    b[0] = P1ClipChunkMagic;
+    b[1] = P1ClipChunkVersion;
+    b[2] = P1ClipChunkTypeData;
+    b[3] = c.flags;
+    P1PutU16(b + 4, c.transferID);
+    P1PutU16(b + 6, c.fragIndex);
+    P1PutU16(b + 8, c.fragCount);
+    memcpy(b + P1ClipChunkHeaderSize, chunk.bytes, chunk.length);
+    return d;
+}
+
+NSData *P1PackClipAck(uint16_t transferID, NSData *sack, NSError **error) {
+    if (error) *error = nil;
+    if (![sack isKindOfClass:[NSData class]] || sack.length == 0 || sack.length % 8 != 0) {
+        if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"SACK 位图必须是 8 字节倍数");
+        return nil;
+    }
+    NSUInteger words = sack.length / 8;
+    if (words > 128) {
+        if (error) *error = P1Err(P1ProtocolErrorPayloadTooLarge, @"SACK 位图超过 128 字");
+        return nil;
+    }
+    if (P1ClipAckHeaderSize + sack.length > P1ClipMaxDatagramBytes) {
+        if (error) *error = P1Err(P1ProtocolErrorPayloadTooLarge, @"ACK 超过 1180B");
+        return nil;
+    }
+    NSMutableData *d = [NSMutableData dataWithLength:P1ClipAckHeaderSize + sack.length];
+    uint8_t *b = d.mutableBytes;
+    b[0] = P1ClipChunkMagic;
+    b[1] = P1ClipChunkVersion;
+    b[2] = P1ClipChunkTypeAck;
+    b[3] = 0;
+    P1PutU16(b + 4, transferID);
+    P1PutU16(b + 6, (uint16_t)words);
+    memcpy(b + P1ClipAckHeaderSize, sack.bytes, sack.length);
+    return d;
+}
+
+BOOL P1UnpackClipChunk(NSData *datagram, P1ClipDataChunk *outData,
+                       P1ClipAck *outAck, NSError **error) {
+    if (error) *error = nil;
+    if (![datagram isKindOfClass:[NSData class]] || datagram.length < P1ClipAckHeaderSize) {
+        if (error) *error = P1Err(P1ProtocolErrorTruncated, @"剪贴板分片不足 8B");
+        return NO;
+    }
+    if (datagram.length > P1ClipMaxDatagramBytes) {
+        if (error) *error = P1Err(P1ProtocolErrorPayloadTooLarge, @"剪贴板分片超过 1180B");
+        return NO;
+    }
+    const uint8_t *b = datagram.bytes;
+    if (b[0] != P1ClipChunkMagic) {
+        if (error) *error = P1Err(P1ProtocolErrorBadMagic, @"剪贴板分片 magic 不符");
+        return NO;
+    }
+    if (b[1] != P1ClipChunkVersion) {
+        if (error) *error = P1Err(P1ProtocolErrorBadVersion, @"剪贴板分片版本不符");
+        return NO;
+    }
+    uint8_t type = b[2];
+    if (type == P1ClipChunkTypeData) {
+        if (datagram.length <= P1ClipChunkHeaderSize) {
+            if (error) *error = P1Err(P1ProtocolErrorTruncated, @"DATA 分片无载荷");
+            return NO;
+        }
+        P1ClipDataChunk c = {0};
+        c.flags = b[3];
+        c.transferID = P1GetU16(b + 4);
+        c.fragIndex = P1GetU16(b + 6);
+        c.fragCount = P1GetU16(b + 8);
+        if (c.fragCount == 0 || c.fragCount > P1ClipMaxFragments) {
+            if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"剪贴板分片数越界");
+            return NO;
+        }
+        if (c.fragIndex >= c.fragCount) {
+            if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"fragIndex >= fragCount");
+            return NO;
+        }
+        NSUInteger len = datagram.length - P1ClipChunkHeaderSize;
+        if (len > P1ClipChunkMaxPayload) {
+            if (error) *error = P1Err(P1ProtocolErrorPayloadTooLarge, @"剪贴板分片超过 1024B");
+            return NO;
+        }
+        c.chunk = [datagram subdataWithRange:NSMakeRange(P1ClipChunkHeaderSize, len)];
+        if (outData) *outData = c;
+        return YES;
+    }
+    if (type == P1ClipChunkTypeAck) {
+        uint16_t words = P1GetU16(b + 6);
+        if (words == 0 || words > 128) {
+            if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"ACK 字数越界");
+            return NO;
+        }
+        if (datagram.length != P1ClipAckHeaderSize + (NSUInteger)words * 8) {
+            if (error) *error = P1Err(P1ProtocolErrorTruncated, @"ACK 长度与字数不符");
+            return NO;
+        }
+        P1ClipAck a = {0};
+        a.transferID = P1GetU16(b + 4);
+        a.sack = [datagram subdataWithRange:NSMakeRange(P1ClipAckHeaderSize, (NSUInteger)words * 8)];
+        if (outAck) *outAck = a;
+        return YES;
+    }
+    if (error) *error = P1Err(P1ProtocolErrorBadHeader, @"未知剪贴板分片类型");
+    return NO;
+}
+
 NSArray<NSData *> *P1FragmentPayload(NSData *payload, P1FrameHeader proto, NSError **error) {
     if (error) *error = nil;
     if (payload.length == 0) {

@@ -73,6 +73,18 @@ done
   -o ./audio_codec_selftest
 ./audio_codec_selftest
 
+# 剪贴板（M4.3）：CB/'K' 编解码 + M1ClipTransfer 可靠传输（丢包重传/latest-wins）
+# + 敏感/文件类型过滤。不碰真实剪贴板、不建链（AppKit 仅用于 NSPasteboard 类型常量）。
+"$CLANG" -fobjc-arc -fmodules -O1 -g -mmacosx-version-min=13.0 \
+  -isysroot "$SDKROOT" -I ../Packages/RDPKit/Sources/Clipboard -I "$P1SRC" \
+  -Wall -Wno-unused-parameter \
+  ../Packages/RDPKit/Sources/Clipboard/M1ClipTransfer.m \
+  ../Packages/RDPKit/Sources/Clipboard/M1ClipboardMonitor.m \
+  "$P1SRC/ProtocolCodec.m" ../Tests/clipboard_selftest.m \
+  -framework Foundation -framework AppKit \
+  -o ./clipboard_selftest
+./clipboard_selftest
+
 # B4：Keychain 配对持久化（临时 service，测后删除；首次运行可能弹一次钥匙串授权）。
 "$CLANG" -fobjc-arc -fmodules -O1 -g -mmacosx-version-min=13.0 \
   -isysroot "$SDKROOT" -I ../Packages/RDPKit/Sources/Control \

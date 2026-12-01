@@ -1182,6 +1182,27 @@ M1-A 打通了跨进程推流，但客户端只会把解码帧写成 PNG——�
 
 ---
 
+## D-31 C2 剪贴板：专用 datagram 连接 + 自建分片/确认可靠传输（2026-12-01，修订 D-26/D-29 的传输选型）
+
+**背景**：D-26/D-29 原定 C2 用「QUIC 双向可靠流」（`rdp1-clip` 上 `nw_connection_start_stream`）。实测不可行：
+
+1. Network.framework 一个 `nw_connection` 只有一个流上下文，**没有同连接多流 API**；
+2. 多 ALPN 共享同一个 `nw_listener` 的 QUIC 参数（`nw_quic_set_stream_is_datagram`），入站子连接继承 listener 的 datagram 语义，改不了流模式；
+3. 混合模式探针（listener = datagram + `rdp1-clip` 客户端流）握手成功但 **host 侧流发送 EOPNOTSUPP（posix/45）**，双向均收不到数据。
+
+**决定**：
+
+1. C2 仍是专用 `rdp1-clip` 连接，但走 **datagram**；可靠传输在应用层自建（与 D-14 控制通道同一思路）：
+   - `'K'` 分片 datagram：magic `K`、ver 1、type（1=DATA/2=ACK）、flags（first/last）、transferID(u16)、fragIndex/fragCount(u16)，载荷 ≤1024B（总包 ≤1180B）；
+   - ACK 带 64-bit SACK 位图（最多 128 字 = 8192 片），接收端每 ≥5ms 回一次、收齐立刻回全量；
+   - 发送窗口 128 片、RTO 200ms 起翻倍至 1.6s、令牌桶限速 ≤4 msg/s 且 ≤8 MiB/s、单条在飞 latest-wins。
+2. CB 消息帧不变（`'CB'` + ver + flags + u32 payloadLen + UTF-8，单条 ≤8 MiB），仅在 `'K'` 分片之间传输。
+3. 协议行为其余口径（文本双向、concealed 排除、防环、默认开启 + `--no-clipboard`）沿用 D-29/Q-08。
+
+**影响**：PROTOCOL §1/§4.3/§6 同步修订；实现见 `M1ClipTransfer`/`M1ClipboardChannel`/`M1ClipboardMonitor`；单测 `clipboard_selftest` 覆盖丢包重传与 latest-wins，集成 `stream_session_selftest` 跑通 C2 双向闭环。
+
+---
+
 ## 附：协议实现进度（2026-11-17）
 
 | 模块 | 状态 | 测试 |

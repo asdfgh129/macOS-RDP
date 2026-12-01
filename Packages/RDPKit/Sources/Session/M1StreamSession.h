@@ -57,6 +57,10 @@ double M1StreamNowMs(void);
 // Host：非主 ALPN 的入站子连接建/拆（握手 ready 后回调；调用方自行在连接上收发）
 @property (nonatomic, copy, nullable) void (^onAuxConnection)(NSString *alpn, M1QuicTransport *connection);
 @property (nonatomic, copy, nullable) void (^onAuxConnectionClosed)(NSString *alpn);
+// Host：子连接入站 datagram（C2 剪贴板双向）。音频是单向下行、不需要这个钩子。
+@property (nonatomic, copy, nullable) void (^onAuxDatagram)(NSString *alpn,
+                                                           M1QuicTransport *connection,
+                                                           NSData *datagram);
 - (nullable M1QuicTransport *)hostConnectionForALPN:(NSString *)alpn;
 // Client：按本会话身份/对端/端口/钉死指纹新拨一条子连接（C1 音频等），由调用方 start 并持有。
 - (nullable M1QuicTransport *)makeClientAuxTransportWithALPN:(NSString *)alpn;

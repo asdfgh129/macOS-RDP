@@ -199,7 +199,9 @@ macOS 没有公开 API 从系统层取「当前全局光标图像」（`NSCursor
 
 ### 6.2 传输
 
-- C2（ALPN `rdp1-clip`），QUIC **双向可靠流**；首条流为控制流（后续可扩方向开关，v2 不做）。
+- C2（ALPN `rdp1-clip`），**datagram + 应用层可靠分片**（D-31，2026-12-01 修正）：QUIC 流方案在当前 Network.framework 不可行（单连接只有一条流、多 ALPN 共享 listener 参数、混合模式实测 EOPNOTSUPP）。
+- `'K'` 分片：magic/ver/type(DATA|ACK)/flags + transferID(u16) + fragIndex/fragCount(u16)，载荷 ≤1024B；ACK 为 64-bit SACK 位图（≤128 字）。
+- 发送窗口 128 片、RTO 200ms 起翻倍至 1.6s、latest-wins；接收端拼 CB 帧后交付，≥5ms 回 ACK、收齐即回全量。
 - 消息帧：`'CB'`(2) + version(1) + flags(1) + len(4) + UTF-8 载荷；单条 ≤8 MiB，连续多条按顺序处理。
 - 限速 ≤4 条/s、≤8 MiB/s；超限丢弃并计数。
 
@@ -288,13 +290,13 @@ macOS 没有公开 API 从系统层取「当前全局光标图像」（`NSCursor
 | M4.1 | 光标位置通道（`P`）+ 客户端叠加层 + 本地指针隐藏 + 诊断 | 可演示 | 1.5 |
 | M4.1b | 形状：内置表；私有 SPI 试验（失败即停） | 可演示 | 0.5 |
 | M4.2 | 音频：SCK audio 输出 + AAC-ELD + C1 连接 + 抖动缓冲 + A/V 同步 | 可听 | 2 |
-| M4.3 | 剪贴板：C2 流 + pasteboard 监视 + 过滤/防环 + TCC 实测 | 可用 | 1 |
+| M4.3 | 剪贴板：C2 datagram 可靠分片（D-31）+ pasteboard 监视 + 过滤/防环 + TCC 实测 | 可用 | 1 |
 | M4.4 | 集成回归 + 12 h soak + RESULTS 证据 | 报告 | 1 |
 
 **M4.0 实现进度（2026-11-30）**：
 
 - 已落地：`M1ControlSessionConfig.features`（Host=支持集 / Client=请求集）；`capabilities` / `session-start` / `session-ready` 的 `features` 贯通（空集不写字段，线上与 v1 一致）；`M1FeaturesIntersect` 统一交集口径；`feature-status` 收发与委托；CLI `--features`（两端，诊断用，未知名丢弃并告警）；单测 25 项（交集纯函数、协商、越权/畸形状态）。全部 368 项单测 PASS，host-agent/client 构建通过。
-- 待做：C1/C2 多连接冒烟——`M1QuicTransport` 的监听侧已扩成「按 ALPN 归类的连接表」（随 M4.2 落地，C1 音频双连接已在回环自检中验证）；C2 剪贴板随 M4.3。
+- 待做：C1/C2 多连接冒烟——已完成：监听侧「按 ALPN 归类的连接表」随 M4.2 落地，C1 音频、C2 剪贴板双连接均在回环自检中验证。
 
 **M4.1 实现进度（2026-11-30，位置通道已完成）**：
 
@@ -319,6 +321,16 @@ macOS 没有公开 API 从系统层取「当前全局光标图像」（`NSCursor
 - 通道：`M1AudioHostChannel` 负责 `feature-status`（opening/active/failed）与 'A' 打包发送；`M1AudioClientChannel` 拨 C1（1s/2s/4s 重拨 ×3）、抖动缓冲（20–80 ms EWMA，硬上限 120 ms，迟到 50 ms 丢）、按 `codec` 变化重建解码器、`discontinuity` 清缓冲、10 ms tick 排期解码。ClientApp 增加 `--audio-delay-ms`（±200）与诊断汇总。
 - 测试：`audio_codec_selftest` 15 项（编解码往返、10 ms 节奏、包长 63–120 B、能量保持、未知 codec/超长载荷/截断拒绝）；抖动缓冲单测 23 项；`stream_session_selftest` 新增 C1 闭环（Host 编码合成正弦 → Client 收/缓冲/解码 10/10、丢包 0、目标缓冲 ~29 ms）。全量单测 410+9+23+15 项 PASS。
 - 待做：13/14/26 真机 NFR-10 玻璃到耳延迟与 A/V p50/p95 偏差打点（A-12/A-13 验证）、12 h 全特性 soak（M4.4）。
+
+**M4.3 实现进度（2026-12-01，剪贴板通道已完成）**：
+
+- 传输修正（D-31）：C2 改为 datagram；`ProtocolCodec` 新增 `P1PackClipMessage/P1UnpackClipMessage`（CB 帧，≤8 MiB）与 `P1PackClipDataChunk/P1PackClipAck/P1UnpackClipChunk`（`K` 分片 ≤1180B、`fragCount` ≤8192、SACK ≤128 字）。
+- 可靠层：`M1ClipTransfer` 单条在飞 latest-wins、窗口 128 片、RTO 200ms→1.6s 重传、令牌桶 ≤4 msg/s 且 ≤8 MiB/s、接收端乱序缓存 + 5ms ACK 节奏 + 完成后全量 ACK 应答重复片。
+- 监视/过滤：`M1ClipboardMonitor` 200ms 轮询 `changeCount`，仅 `NSPasteboardTypeString`；concealed/transient/auto-generated/1Password/文件类型跳过；最近 8 条 SHA-256 防环；`applyRemoteText:` 先记哈希再写板。
+- 通道：`M1ClipboardHostChannel`（入站子连接 + `onAuxDatagram` 转发）与 `M1ClipboardClientChannel`（拨 `rdp1-clip`，1s/2s/4s 重拨 ×3）；`feature-status` 口径同音频；Host `hostALPNs` 注册 `rdp1-clip`。
+- 产品接线：默认双向开启（FR-11/Q-08），两端 `--no-clipboard` 关闭；Host 摘要新增 `剪贴板 文本上行/下行/发送失败`，Client 打印并写 JSON `clipboard`。
+- 测试：`clipboard_selftest` 37 项（CB/`K`/ACK 编解码与拒绝路径、64 KiB 65 片闭环、丢 3 片后重传补齐、latest-wins、敏感类型过滤）；`stream_session_selftest` 新增 C2 真实 QUIC 双向闭环（host↔client 文本互通、双方 ACK 各 1 条）。全量单测 410+9+23+15+37 项 PASS，集成 PASSED。
+- 待做：A-11 真机验证（13/14 冻结至 12-02 20:48；本机 Sequoia 15.5 需 GUI Terminal 跑）——macOS 15+ 后台读板提示若出现，降级为只同步远端→本地；M4.4 全特性 soak 纳入剪贴板计数。
 
 排期约束：13/14 到 12-02 20:48 前不可用；WAN 测试依赖 26 可用性。
 

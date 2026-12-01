@@ -73,6 +73,9 @@ static NSString *M1DescribeEndpoint(nw_connection_t conn) {
 // 直到超时，全程无错误码（实测调用栈见 docs/RESULTS-BY-OS.md NEG-03）。
 //
 // 放进一次性临时钥匙串后，条目不会污染用户钥匙串，ACL 每次都按当前进程现建。
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
 static SecKeychainRef gM1TempKeychain = NULL;
 
 static void M1DestroyTempKeychain(void) {
@@ -176,6 +179,8 @@ static SecIdentityRef M1CopyIdentity(NSString *path, NSString *password,
     }
     return ident;
 }
+
+#pragma clang diagnostic pop
 
 // 同一个 p12 在**一个进程里只导入一次**。
 //

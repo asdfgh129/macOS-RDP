@@ -21,6 +21,7 @@ RDKIT = {
     "Input": ["M1InputLogic", "M1InputInjector"],
     "Session": ["M1StreamSession"],
     "Audio": ["M1AudioJitterBuffer", "M1AudioEncoder", "M1AudioDecoder", "M1AudioPlayer", "M1AudioChannel"],
+    "Clipboard": ["M1ClipTransfer", "M1ClipboardChannel", "M1ClipboardMonitor"],
 }
 PROTO = ["ProtocolCodec", "P1SessionState", "P1InputCodec", "P1Coordinate"]
 # M1RDPDriver 依赖的显示配置实现（来自探针目录，不搬文件）
@@ -313,6 +314,7 @@ HEADERS = [
     "$(SRCROOT)/Packages/RDPKit/Sources/Transport", "$(SRCROOT)/Packages/RDPKit/Sources/Control",
     "$(SRCROOT)/Packages/RDPKit/Sources/Display", "$(SRCROOT)/Packages/RDPKit/Sources/Input",
     "$(SRCROOT)/Packages/RDPKit/Sources/Session", "$(SRCROOT)/Packages/RDPKit/Sources/Audio",
+    "$(SRCROOT)/Packages/RDPKit/Sources/Clipboard",
     "$(SRCROOT)/Packages/ProtocolCodec/Sources", "$(SRCROOT)/M1-Skeleton/src",
     "$(SRCROOT)/P1-ClientProbe/src", "$(SRCROOT)/P0-TahoeProbe/src",
     "$(SRCROOT)/P0V-DisplayIsolation/src", "$(SRCROOT)/P0V-RootDaemon/src",

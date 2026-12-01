@@ -21,5 +21,7 @@
 #import "M1ControlSession.h"
 #import "M1StreamSession.h"
 #import "M1AudioChannel.h"
+#import "M1ClipboardChannel.h"
+#import "M1ClipboardMonitor.h"
 
 #endif /* RDPApp_Bridging_Header_h */

@@ -27,6 +27,8 @@
 #import "M1QuicTransport.h"
 #import "M1StreamSession.h"
 #import "M1AudioChannel.h"
+#import "M1ClipboardChannel.h"
+#import "M1ClipboardMonitor.h"
 #import "P0VDisplayControl.h"
 
 #pragma mark - 测试替身（不碰 WindowServer）
@@ -146,14 +148,14 @@ static void AgentServeUsage(void) {
         "       [--max-sessions N] [--display ID] [--mirror] [--keep-main]\n"
         "       [--inject record|real] [--identity PATH] [--pass PASS] [--out JSON]\n"
         "       [--allow-fingerprint HEX] [--forget-pairing]\n"
-        "       [--features cursor,audio,clipboard]\n"
+        "       [--features cursor,audio,clipboard] [--no-clipboard]\n"
         "  默认独占会话（按客户端规格建虚拟屏并禁物理屏）；--mirror 采物理主屏仅作诊断。\n"
         "  --inject 默认 record；双机真机验收改 real（需辅助功能授权）。\n"
         "  --allow-fingerprint 钉死允许接入的客户端证书指纹（NFR-07；成功后写入钥匙串，\n"
         "                     之后启动自动复用；不给且钥匙串为空则任何客户端可接入）。\n"
         "  --forget-pairing 清除钥匙串里保存的客户端指纹并退出。\n"
-        "  --features 声明本机支持的 M4 特性；cursor/audio 数据面已启用（光标上报、音频下行），\n"
-        "             clipboard 目前只完成协商。\n"
+        "  --features 声明本机支持的 M4 特性；cursor/audio/clipboard 数据面均已启用。\n"
+        "             剪贴板默认双向开启（FR-11），--no-clipboard 关闭。\n"
         "  --max-sessions 默认 1（一个客户端一个 agent）；N>1 时每个会话结束即清理并等下一个，0=不限。\n");
 }
 
@@ -193,7 +195,7 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
     NSUInteger maxSessions = 1;
     int32_t outW = 0, outH = 0, specW = 0, specH = 0;
     CGDirectDisplayID displayID = CGMainDisplayID();
-    BOOL exclusive = YES, keepMain = NO;
+    BOOL exclusive = YES, keepMain = NO, noClipboard = NO;
 
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
@@ -215,6 +217,7 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
         else if (!strcmp(a, "--keep-main")) keepMain = YES;
         else if (!strcmp(a, "--allow-fingerprint") && i + 1 < argc) allowFp = [NSString stringWithUTF8String:argv[++i]];
         else if (!strcmp(a, "--features") && i + 1 < argc) featuresText = [NSString stringWithUTF8String:argv[++i]];
+        else if (!strcmp(a, "--no-clipboard")) noClipboard = YES;
         else { AgentServeUsage(); return NO; }
     }
     if (specText && !AgentParseSpec(specText, &specW, &specH)) { AgentServeUsage(); return NO; }
@@ -266,14 +269,19 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
     host.localFingerprint = localFp;
     host.expectedFingerprint = pinnedFp;
     host.fps = fps;
-    // M4.2：同一端口同时接受 C0（控制/视频/光标）与 C1（音频）子连接。
-    host.hostALPNs = @[ @"rdp1", @"rdp1-audio" ];
-    NSArray<NSString *> *features = AgentParseFeatures(featuresText);
-    host.features = features;
-    if (features.count > 0) {
-        printf("  [特性] 本机声明支持: %s（cursor/audio 数据面已启用，clipboard 仅协商）\n",
-               [features componentsJoinedByString:@","].UTF8String);
+    // M4.2/M4.3：同一端口同时接受 C0（控制/视频/光标）、C1（音频）、C2（剪贴板）子连接。
+    host.hostALPNs = @[ @"rdp1", @"rdp1-audio", @"rdp1-clip" ];
+    // FR-11/Q-08：剪贴板默认开启，--no-clipboard 关闭；cursor/audio 仍由 --features 显式声明。
+    NSMutableArray<NSString *> *features = [AgentParseFeatures(featuresText) mutableCopy]
+        ?: [NSMutableArray array];
+    if (noClipboard) {
+        [features removeObject:M1FeatureClipboard];
+    } else if (![features containsObject:M1FeatureClipboard]) {
+        [features addObject:M1FeatureClipboard];
     }
+    host.features = features;
+    printf("  [特性] 本机声明支持: %s（cursor/audio/clipboard 数据面已启用）\n",
+           [features componentsJoinedByString:@","].UTF8String);
 
     // 显示事务串行队列：建屏/还屏都是秒级 WindowServer 事务，跨轮必须互斥。
     // 上一轮收尾还屏期间，下一位客户端的 session-start 要在这里排队等它做完，
@@ -529,8 +537,62 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
         [audioChannel stop];
         audioChannel = nil;
     };
+    // M4.3：文本剪贴板（C2）。默认双向开启（Q-08），--no-clipboard 关闭。
+    __block M1ClipboardHostChannel *clipChannel = nil;
+    __block M1ClipboardMonitor *clipMonitor = nil;
+    __block uint64_t clipTextsSentTotal = 0, clipTextsReceivedTotal = 0, clipSendFailuresTotal = 0;
+    void (^stopClipboard)(void) = ^{
+        if (clipChannel) {
+            clipTextsSentTotal += clipChannel.textsSent;
+            clipTextsReceivedTotal += clipChannel.textsReceived;
+            clipSendFailuresTotal += clipChannel.sendFailures;
+            [clipChannel stop];
+            clipChannel = nil;
+        }
+        [clipMonitor stop];
+        clipMonitor = nil;
+    };
     __weak M1StreamNode *weakHost = host;
     host.onAuxConnection = ^(NSString *alpn, M1QuicTransport *connection) {
+        if ([alpn isEqualToString:@"rdp1-clip"]) {
+            NSArray<NSString *> *enabled = weakHost.session.enabledFeatures ?: @[];
+            if (![enabled containsObject:M1FeatureClipboard]) {
+                printf("  [剪贴板] 本会话未协商 clipboard，拒绝子连接\n");
+                [connection cancel];
+                return;
+            }
+            stopClipboard();
+            M1ClipboardHostChannel *ch =
+                [[M1ClipboardHostChannel alloc] initWithTransport:connection];
+            ch.onFeatureStatus = ^(NSString *state, NSString *detail) {
+                BOOL ok = [weakHost.session sendFeatureStatus:M1FeatureClipboard state:state detail:detail];
+                printf("  [剪贴板] feature-status %s%s%s（send=%d）\n", state.UTF8String,
+                       detail.length ? " " : "", detail.UTF8String ?: "", ok);
+            };
+            ch.onRemoteText = ^(NSString *text) {
+                M1ClipboardMonitor *m = clipMonitor;
+                if (m) [m applyRemoteText:text];
+            };
+            M1ClipboardMonitor *mon = [[M1ClipboardMonitor alloc] init];
+            mon.onLocalText = ^(NSString *text) {
+                M1ClipboardHostChannel *c = clipChannel;
+                if (c) [c sendLocalText:text];
+            };
+            mon.onSkipped = ^(NSString *reason) {
+                printf("  [剪贴板] 本地跳过（%s）\n", reason.UTF8String);
+            };
+            NSError *clipErr = nil;
+            if (![ch startWithError:&clipErr]) {
+                printf("  [剪贴板] 启动失败: %s\n", clipErr.localizedDescription.UTF8String ?: "unknown");
+                [connection cancel];
+                return;
+            }
+            clipChannel = ch;
+            clipMonitor = mon;
+            [mon start];
+            printf("  [剪贴板] 子连接就绪，200ms 轮询本地剪贴板（--no-clipboard 可关）\n");
+            return;
+        }
         if (![alpn isEqualToString:@"rdp1-audio"]) return;
         NSArray<NSString *> *enabled = weakHost.session.enabledFeatures ?: @[];
         if (![enabled containsObject:M1FeatureAudio]) {
@@ -557,9 +619,19 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
                ch.codec == P1AudioCodecAACELD ? "AAC-ELD" : "AAC-LC", ch.framesPerPacket);
     };
     host.onAuxConnectionClosed = ^(NSString *alpn) {
+        if ([alpn isEqualToString:@"rdp1-clip"]) {
+            printf("  [剪贴板] 子连接断开\n");
+            stopClipboard();
+            return;
+        }
         if (![alpn isEqualToString:@"rdp1-audio"]) return;
         printf("  [音频] 子连接断开\n");
         stopAudioChannel();
+    };
+    host.onAuxDatagram = ^(NSString *alpn, M1QuicTransport *connection, NSData *datagram) {
+        if (![alpn isEqualToString:@"rdp1-clip"]) return;
+        M1ClipboardHostChannel *c = clipChannel;
+        if (c) [c handleDatagram:datagram];
     };
 
     // 启动一组管线；任一失败就停掉本批并返回 NO（调用方负责回滚显示）。
@@ -771,6 +843,7 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
         if (host.session) return;
         [host flushSimulatedHeld];
         stopAudioChannel();
+        stopClipboard();
         retirePipelines();
         @synchronized (lastKeyframeByDisplay) { [lastKeyframeByDisplay removeAllObjects]; }
         [host prepareForNextSession];
@@ -878,6 +951,7 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
     // 再用队列屏障把收尾/还屏全部排干，最后才还屏退出。
     [host shutdown];
     stopAudioChannel();
+    stopClipboard();
     dispatch_sync(displayTxQueue, ^{
         retirePipelines();
         endExclusive();
@@ -911,6 +985,8 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
            host.cursorPacketsSent, host.cursorSendFailures);
     printf("serve: 音频包 sent=%llu fail=%llu bytes=%llu\n",
            audioPacketsTotal, audioSendFailuresTotal, audioBytesTotal);
+    printf("serve: 剪贴板 文本上行=%llu 下行=%llu 发送失败=%llu\n",
+           clipTextsSentTotal, clipTextsReceivedTotal, clipSendFailuresTotal);
     NSDictionary *ctlDiag = [host controlDiagnostics];
     printf("serve: 光标形状 sent=%ld（SPI=%s）\n",
            (long)[ctlDiag[@"cursorShapesSent"] integerValue],
@@ -927,6 +1003,7 @@ static BOOL AgentRunServe(int argc, const char *argv[]) {
             @"framesSent": @(sent), @"fragmentsSent": @(fragments),
             @"framesDroppedBeforeEncoder": @(dropped),
             @"inputOK": @(injectOK), @"inputFail": @(injectFail),
+            @"clipboardUp": @(clipTextsSentTotal), @"clipboardDown": @(clipTextsReceivedTotal),
             @"cursorSent": @(host.cursorPacketsSent),
             @"cursorSendFailures": @(host.cursorSendFailures),
             @"cursorShapesSent": ctlDiag[@"cursorShapesSent"] ?: @0,

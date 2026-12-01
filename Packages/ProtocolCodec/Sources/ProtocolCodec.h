@@ -178,6 +178,59 @@ BOOL P1UnpackAudioPacket(NSData *datagram, P1AudioPacket *out,
                          NSData * _Nullable * _Nullable payload,
                          NSError * _Nullable * _Nullable error);
 
+#pragma mark - 剪贴板（v2-draft，PROTOCOL.md §4.3）
+
+// 文本消息帧 'CB'：8B 头 + UTF-8 载荷，单条 ≤8 MiB。
+extern const uint16_t   P1ClipMessageMagic;        // 0x4342 'CB'
+extern const uint8_t    P1ClipVersion;             // 1
+extern const NSUInteger P1ClipMessageHeaderSize;   // 8
+extern const NSUInteger P1ClipMaxMessageBytes;     // 8 MiB
+
+// C2（rdp1-clip）是专用 datagram 连接：共享 listener 的 QUIC 参数无法按 ALPN
+// 单独切到流模式，Network.framework 也不暴露同连接多流（实测流发送 EOPNOTSUPP），
+// 故可靠传输改在应用层做：'K' 分片 datagram + 64-bit SACK 位图确认（D-31）。
+extern const uint8_t    P1ClipChunkMagic;          // 0x4B 'K'
+extern const uint8_t    P1ClipChunkVersion;        // 1
+extern const NSUInteger P1ClipChunkHeaderSize;     // 10（DATA）
+extern const NSUInteger P1ClipAckHeaderSize;       // 8（ACK）
+extern const NSUInteger P1ClipChunkMaxPayload;     // 1024
+extern const uint16_t   P1ClipMaxFragments;        // 8192（8 MiB / 1024）
+extern const NSUInteger P1ClipMaxDatagramBytes;    // 1180
+
+typedef NS_ENUM(uint8_t, P1ClipChunkType) {
+    P1ClipChunkTypeData = 1,
+    P1ClipChunkTypeAck = 2,
+};
+
+typedef NS_OPTIONS(uint8_t, P1ClipChunkFlags) {
+    P1ClipChunkFlagFirst = 1 << 0,   // 消息首片（诊断用，接收端不依赖）
+    P1ClipChunkFlagLast = 1 << 1,    // 消息末片
+};
+
+typedef struct {
+    uint16_t transferID;
+    uint16_t fragIndex;
+    uint16_t fragCount;
+    uint8_t  flags;
+    NSData * _Nullable chunk;
+} P1ClipDataChunk;
+
+typedef struct {
+    uint16_t transferID;
+    // ackCount × u64 大端位图；bit (word*64+i) 置位 = fragIndex 已收。
+    NSData * _Nullable sack;
+} P1ClipAck;
+
+NSData * _Nullable P1PackClipMessage(NSData *payload, NSError * _Nullable * _Nullable error);
+BOOL P1UnpackClipMessage(NSData *frame, NSData * _Nullable * _Nullable payload,
+                         NSError * _Nullable * _Nullable error);
+NSData * _Nullable P1PackClipDataChunk(P1ClipDataChunk c, NSError * _Nullable * _Nullable error);
+NSData * _Nullable P1PackClipAck(uint16_t transferID, NSData *sack,
+                                 NSError * _Nullable * _Nullable error);
+// 按 type 分派：DATA 填 outData，ACK 填 outAck（另一个不写）。
+BOOL P1UnpackClipChunk(NSData *datagram, P1ClipDataChunk * _Nullable outData,
+                       P1ClipAck * _Nullable outAck, NSError * _Nullable * _Nullable error);
+
 // 把一帧编码数据切成若干分片，每片已带好 26 字节头并返回完整可发送的 NSData。
 // 分片载荷上限 P1FrameMaxPayload，片段数上限 P1FrameMaxFragments。
 NSArray<NSData *> * _Nullable P1FragmentPayload(NSData *payload,

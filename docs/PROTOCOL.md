@@ -3,8 +3,8 @@
 | 项 | 值 |
 |---|---|
 | 版本 | protocol v2-draft（M4，2026-11-30）；v1 冻结版（2026-11-18）仍是已部署基线 |
-| 日期 | 2026-11-16；2026-11-18 11:20 冻结；2026-11-22 帧头 v3；2026-11-23 多屏字段（v1.3）；2026-11-24 v1.4 会话内换屏 + text 输入；2026-11-30 v2-draft 特性协商 + 光标/音频/剪贴板子通道 |
-| 状态 | **v1 已冻结（2026-11-18 11:20），作为 M1 基线**。v2 增量（§3.3、§4.1–§4.3、§6）为 **M4 已冻结设计**（2026-11-30，D-26..D-29）；§3.3 特性协商与 `feature-status` 随 M4.0 落地，§4.1 光标位置包随 M4.1 落地，§4.2 音频包随 M4.2 落地（2026-11-30），§4.3 待 M4.3；未协商时行为与 v1 完全一致 |
+| 日期 | 2026-11-16；2026-11-18 11:20 冻结；2026-11-22 帧头 v3；2026-11-23 多屏字段（v1.3）；2026-11-24 v1.4 会话内换屏 + text 输入；2026-11-30 v2-draft 特性协商 + 光标/音频/剪贴板子通道；2026-12-01 C2 传输修正（D-31） |
+| 状态 | **v1 已冻结（2026-11-18 11:20），作为 M1 基线**。v2 增量（§3.3、§4.1–§4.3、§6）为 **M4 已冻结设计**（2026-11-30，D-26..D-29）；§3.3 特性协商与 `feature-status` 随 M4.0 落地，§4.1 光标位置包随 M4.1 落地，§4.2 音频包随 M4.2 落地（2026-11-30），§4.3 剪贴板随 M4.3 落地（2026-12-01，C2 改为 datagram + `K` 分片；D-31）；未协商时行为与 v1 完全一致 |
 | 上位文档 | `docs/DESIGN.md` §3.2 / §4.3 / §5 |
 
 ---
@@ -17,7 +17,7 @@
 |---|---|---|---|---|
 | 控制 + 视频 | **QUIC datagram**（C0） | 47991/udp | `rdp1` | 控制消息（首字节 `C`）+ 编码帧（`M`）+ 光标位置（`P`，v2） |
 | 音频 | QUIC datagram（C1，v2） | 同上 | `rdp1-audio` | 音频包（首字节 `A`），100 pkt/s |
-| 剪贴板 | QUIC 可靠流（C2，v2） | 同上 | `rdp1-clip` | 文本消息（`CB` 帧），低频大块 |
+| 剪贴板 | QUIC **datagram**（C2，v2；自建可靠分片，D-31） | 同上 | `rdp1-clip` | 文本消息（`CB` 帧装在 `K` 分片里），低频大块 |
 | 发现 | Bonjour/mDNS `_macos-rdp._tcp` | — | — | Host 广播：名称、协议版本范围、配对状态 |
 
 - 三条连接**全部由客户端主动拨号**到 Host 同一 UDP 端口，Host listener 按 ALPN 归类到同一会话；NAT 只需一条固定端口映射（D-25）。
@@ -204,16 +204,36 @@ Host 保持 `showsCursor=NO`（帧内不烧光标），另发独立位置包；1
 
 **实现（M4.2，2026-11-30）**：Host 在 `features` 协商出 audio 后仅对首屏管线开 SCK `capturesAudio`（48 kHz/2ch，排除本进程音频），PCM 经 `M1AudioHostChannel` 用 AudioToolbox AAC-ELD 编码（CBR 480 样本/包，无 cookie；不可用时自动降 AAC-LC 1024 样本/包，`codec` 字段随之变化，接收端按 `codec` 变化重建解码器）；`feature-status` 依次 `opening`→首个包发出后 `active`，编码器准备失败为 `failed` 并拒绝该子连接。Client `M1AudioClientChannel` 用同一身份/钉死指纹拨 `rdp1-audio`（1s/2s/4s 退避，3 次后 `failed`，不影响视频）；抖动缓冲按到达偏差 EWMA(1/16) 自适应目标，`audioDelayMs` 并入排期（±200 ms 钳制）；解码输出交错 float32 → AudioUnit 播放（200 ms FIFO，欠载补零即 PLC 本期形态），重拨/编码器重建后首包置 `discontinuity` 并清缓冲。入站子连接在交给上层回调前已置 Ready，回调内可直接发包（C1 首包不被「未就绪」拒发）。
 
-### 4.3 剪贴板流（v2，C2 QUIC 可靠流）
+### 4.3 剪贴板通道（v2，C2 datagram + 自建可靠分片）
 
-客户端在协商出 `clipboard` 后建立 `rdp1-clip` 连接并开双向流；消息帧：
+**传输修正（D-31，2026-12-01）**：原设计「QUIC 双向可靠流」在当前 Network.framework 下不可实现——一个 `nw_connection` 只有一个流上下文、无同连接多流 API，且多 ALPN 共享 listener 的 QUIC 参数，入站子连接只能继承 datagram 语义（混合模式实测 host 侧流发送 EOPNOTSUPP）。因此 C2 仍为专用 `rdp1-clip` 连接，但走 datagram，可靠性在应用层自建（与控制通道 D-14 同思路）。
+
+客户端在协商出 `clipboard` 后拨 `rdp1-clip` 连接；每条消息先编码为 CB 帧，再切成 `K` 分片 datagram 传输。
+
+**CB 消息帧**（重组完成后交付）：
 
 | 偏移 | 字段 | 宽度 | 说明 |
 |---|---|---|---|
 | 0 | magic `CB` | 2 | 0x4342 |
 | 2 | version | 1 | 1 |
 | 3 | flags | 1 | 保留（0） |
-| 4 | payloadLen | 4 | UTF-8 载荷字节数，≤ `clipboard.maxBytes` |
+| 4 | payloadLen | 4 | UTF-8 载荷字节数，≤ 8388608（8 MiB） |
+
+**`K` 分片 datagram**（magic `K`=0x4B，version 1）：
+
+| 偏移 | 字段 | 宽度 | 说明 |
+|---|---|---|---|
+| 0 | magic `'K'` | 1 | 0x4B |
+| 1 | version | 1 | 1 |
+| 2 | type | 1 | 1=DATA，2=ACK |
+| 3 | flags | 1 | DATA：bit0=first、bit1=last；ACK：0 |
+| 4 | transferID | 2 | 每条消息 +1（0 跳过），latest-wins |
+| 6 | fragIndex / ackWords | 2 | DATA：分片下标；ACK：SACK 字数 |
+| 8 | fragCount / — | 2 | DATA：总片数（≤8192）；ACK：位图从偏移 8 开始 |
+
+- DATA 载荷 = 包长 − 10，≤1024 B（总包 ≤1180 B）；`fragCount` ≤8192，`K` 包超界即丢弃。
+- ACK 载荷为 `ackWords × u64` 大端位图，bit (word×64+i) 置位 = `fragIndex` 已收；`ackWords` 1–128，长度必须与字数一致。
+- 发送端：窗口 128 片在飞、RTO 200ms 起翻倍至 1.6s 超时重传、新的本地复制直接顶掉在飞消息；接收端：按 transferID 归并，乱序缓存，收齐校验 CB 后交付；≥5ms 回 ACK，收齐立刻回全量 ACK，已完成的 transferID 重复到达时重发全量 ACK。
 
 单条 ≤8 MiB、≤4 条/s、≤8 MiB/s；只同步 `text/plain`，命中 concealed/transient/auto-generated 类型一律不同步（D-29）。防环：本地记录最近 8 条内容哈希，收到远端内容写板后自身轮询看到同哈希跳过；双向冲突 last-writer-wins。
 
@@ -237,11 +257,11 @@ Host 保持 `showsCursor=NO`（帧内不烧光标），另发独立位置包；1
 - v2 子通道（D-26）：只在已钉死指纹 + STREAMING + 特性协商成功的会话内接受；任一子通道失败只降级、不断会话。
 - `cursor-shape`：PNG ≤128×128、≤64 KB，热点必须在图内，解码失败即丢弃（防畸形图/超大图 DoS）；位置包坐标钳到 [0,1]、未知 `displayID` 丢弃。
 - 音频：单包 ≤1180 B、`codec` 白名单、抖动缓冲硬上限 120 ms。
-- 剪贴板：concealed/transient/auto-generated 类型一律不同步；单条 ≤8 MiB、限速 4 条/s；内容不落盘。
+- 剪贴板：concealed/transient/auto-generated 与文件类型一律不同步；单条 ≤8 MiB、限速 4 条/s；`K` 分片 ≤1180 B、`fragCount` ≤8192、SACK 字数 ≤128；内容不落盘。
 
 ## 7. 待决与变更
 
 - D-01 已决（2026-11-17，QUIC datagram）；**v1 已冻结（2026-11-18 11:20）**。帧通道实现细则（ALPN `rdp1`；v2 另注册 `rdp1-audio`/`rdp1-clip`；idle timeout 30s、max UDP payload 1200B、分片上限 1150B）见 D-01 与 §4，由 M1 按此实现，不再作为冻结前置；拥塞控制使用 Network.framework 默认策略，P2 双机实测后再评估调优。
 - 光标通道（FR-10）：v1 预留的 `type:"cursor"` 在 v2 落地为「位置包 §4.1 + 形状消息 `cursor-shape`」，设计见 D-27 / `docs/M4-DESIGN.md` §4。
 - 多屏（M2）只扩展既有消息字段（`displayID` 贯通关键帧/补片、`frameSeq` 按屏独立），不改帧头格式与 `v` 版本号；`specs` 上限 8 屏，超出由 Host 明确拒绝。
-- 变更记录：v2-draft 2026-11-30 **§1 对齐实现（三连接/ALPN 注册表）+ §3 增 `feature-status`/`cursor-shape` + §3.3 特性协商 + §4.1 光标包/§4.2 音频包/§4.3 剪贴板流 + §6 安全增项**（D-26..D-29，`docs/M4-DESIGN.md`）；v1.4 2026-11-24 **§3 新增 `session-update-result`、§3.1 新增 `text` 输入与逐键 `flagsChanged` 语义、§3.2 补 `session-update` 事务规则**（FR-06/FR-07，JSON `v` 仍为 1）；v1.3 2026-11-23 **§3 新增 `frame-nack` 与 §3.2 多屏路由**（per-display 序号/限流、`displayID=0` 兼容语义、8 屏上限）；v1.2-draft 2026-11-22 **帧头 v3（26B，内嵌 `capturedAtUs`）+ 控制通道 `time-sync`/`time-sync-reply`**，为 A-02 提供 capture→render 打点（JSON `v` 不变）；v1.1-draft 2026-11-18 **§3.1 明确 `displayID` 位置（两处都带）+ 只在 STREAMING 态收发**，实现见 D-17；v1-draft 2026-11-16 首次起草；2026-11-17 按 D-01 更新 §1/§4/§6/§7（帧通道 = QUIC datagram）；2026-11-18 分片上限由 1200 下调为 1150 B，并补齐 §3.1 输入编解码与 §2 状态机的单测实现；2026-11-18 11:20 **冻结为 v1**（评审通过，M1 基线），QUIC 实现细则以 D-01 为准，双机端到端实测转入 P2 验收。
+- 变更记录：v2-draft 2026-12-01 **§1/§4.3/§6 C2 改为 datagram + `K` 分片自建可靠传输**（D-31，平台不支持共享 listener 按 ALPN 切流）；v2-draft 2026-11-30 **§1 对齐实现（三连接/ALPN 注册表）+ §3 增 `feature-status`/`cursor-shape` + §3.3 特性协商 + §4.1 光标包/§4.2 音频包/§4.3 剪贴板流 + §6 安全增项**（D-26..D-29，`docs/M4-DESIGN.md`）；v1.4 2026-11-24 **§3 新增 `session-update-result`、§3.1 新增 `text` 输入与逐键 `flagsChanged` 语义、§3.2 补 `session-update` 事务规则**（FR-06/FR-07，JSON `v` 仍为 1）；v1.3 2026-11-23 **§3 新增 `frame-nack` 与 §3.2 多屏路由**（per-display 序号/限流、`displayID=0` 兼容语义、8 屏上限）；v1.2-draft 2026-11-22 **帧头 v3（26B，内嵌 `capturedAtUs`）+ 控制通道 `time-sync`/`time-sync-reply`**，为 A-02 提供 capture→render 打点（JSON `v` 不变）；v1.1-draft 2026-11-18 **§3.1 明确 `displayID` 位置（两处都带）+ 只在 STREAMING 态收发**，实现见 D-17；v1-draft 2026-11-16 首次起草；2026-11-17 按 D-01 更新 §1/§4/§6/§7（帧通道 = QUIC datagram）；2026-11-18 分片上限由 1200 下调为 1150 B，并补齐 §3.1 输入编解码与 §2 状态机的单测实现；2026-11-18 11:20 **冻结为 v1**（评审通过，M1 基线），QUIC 实现细则以 D-01 为准，双机端到端实测转入 P2 验收。

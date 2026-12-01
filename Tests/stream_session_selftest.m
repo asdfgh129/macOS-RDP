@@ -13,6 +13,7 @@
 #import "M1QuicTransport.h"
 #import "M1StreamSession.h"
 #import "M1AudioChannel.h"
+#import "M1ClipboardChannel.h"
 #import "ProtocolCodec.h"
 
 // 音频子连接收包探针（C1：Host→Client 'A' datagram）。
@@ -59,9 +60,9 @@ int main(int argc, const char *argv[]) {
         host.identityPath = identity;
         host.identityPass = pass;
         host.localFingerprint = fp;
-        host.features = @[ M1FeatureCursor ];
-        // M4.2/A-15：同一端口同时接受 C1 音频子连接（按 ALPN 归类）。
-        host.hostALPNs = @[ @"rdp1", @"rdp1-audio" ];
+        host.features = @[ M1FeatureCursor, M1FeatureClipboard ];
+        // M4.2/M4.3：同一端口同时接受 C1 音频 / C2 剪贴板子连接（按 ALPN 归类）。
+        host.hostALPNs = @[ @"rdp1", @"rdp1-audio", @"rdp1-clip" ];
         host.displayProvider = ^NSArray<NSDictionary *> *(NSDictionary *message, NSError **perr) {
             (void)message; (void)perr;
             return @[@{@"displayID": @8888, @"w": @1280, @"h": @720, @"synthetic": @YES},
@@ -80,7 +81,7 @@ int main(int argc, const char *argv[]) {
         client.identityPath = identity;
         client.identityPass = pass;
         client.expectedFingerprint = fp;
-        client.features = @[ M1FeatureCursor ];
+        client.features = @[ M1FeatureCursor, M1FeatureClipboard ];
         if (![client startAsClientTo:@"127.0.0.1" port:host.port timeout:12000 error:&err]) {
             fprintf(stderr, "✗ client 握手: %s\n", err.localizedDescription.UTF8String ?: "unknown");
             [host shutdown];
@@ -247,9 +248,21 @@ int main(int argc, const char *argv[]) {
         // M4.2 闭环：Host 编码（合成 440Hz 正弦）→ C1 'A' → Client 抖动缓冲 → 解码。
         // playbackEnabled=NO：测试机不出声，仍走完整收包/缓冲/解码路径。
         __block M1AudioHostChannel *hostAudioCh = nil;
+        __block M1ClipboardHostChannel *hostClipCh = nil;
         uint64_t audioBaseUs =
             (uint64_t)llround([[NSDate date] timeIntervalSince1970] * 1e6) + 20000;
         host.onAuxConnection = ^(NSString *alpn, M1QuicTransport *connection) {
+            if ([alpn isEqualToString:@"rdp1-clip"]) {
+                M1ClipboardHostChannel *ch = [[M1ClipboardHostChannel alloc] initWithTransport:connection];
+                NSError *he = nil;
+                if (![ch startWithError:&he]) {
+                    fprintf(stderr, "  [剪贴板] host 通道启动失败: %s\n",
+                            he.localizedDescription.UTF8String ?: "?");
+                    return;
+                }
+                hostClipCh = ch;
+                return;
+            }
             if (![alpn isEqualToString:@"rdp1-audio"]) return;
             M1AudioHostChannel *ch = [[M1AudioHostChannel alloc] initWithTransport:connection];
             NSError *he = nil;
@@ -297,6 +310,67 @@ int main(int argc, const char *argv[]) {
                     hostAudioCh.packetsSent, audioClient.packetsDecoded);
             [host shutdown]; [client shutdown];
             return 18;
+        }
+
+        // M4.3：C2 剪贴板闭环（rdp1-clip datagram + 'K' 分片可靠传输，D-31）。
+        // 两端只走通道层，不碰真实剪贴板（监视器由产品端负责，单测已覆盖过滤逻辑）。
+        __block NSString *clipHostGot = nil;
+        __block NSString *clipClientGot = nil;
+        host.onAuxDatagram = ^(NSString *alpn, M1QuicTransport *connection, NSData *datagram) {
+            if (![alpn isEqualToString:@"rdp1-clip"]) return;
+            M1ClipboardHostChannel *ch = hostClipCh;
+            if (ch) [ch handleDatagram:datagram];
+        };
+        M1ClipboardClientChannel *clipClient = [[M1ClipboardClientChannel alloc] initWithNode:client];
+        clipClient.onRemoteText = ^(NSString *text) { clipClientGot = text; };
+        if (![clipClient startWithError:&err]) {
+            fprintf(stderr, "✗ 剪贴板客户端通道启动失败: %s\n",
+                    err.localizedDescription.UTF8String ?: "unknown");
+            [host shutdown]; [client shutdown];
+            return 19;
+        }
+        NSDate *clipDeadline = [NSDate dateWithTimeIntervalSinceNow:6.0];
+        while ([clipDeadline timeIntervalSinceNow] > 0 &&
+               !(hostClipCh.isActive && clipClient.isActive)) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        if (!hostClipCh.isActive || !clipClient.isActive) {
+            fprintf(stderr, "✗ 剪贴板子连接未就绪（host=%d client=%d）\n",
+                    hostClipCh.isActive, clipClient.isActive);
+            [clipClient stop]; [host shutdown]; [client shutdown];
+            return 20;
+        }
+        // host → client
+        NSString *upText = @"host→client 文本 · C2 剪贴板";
+        hostClipCh.onRemoteText = ^(NSString *text) { clipHostGot = text; };
+        [hostClipCh sendLocalText:upText];
+        NSDate *upDeadline = [NSDate dateWithTimeIntervalSinceNow:6.0];
+        while ([upDeadline timeIntervalSinceNow] > 0 &&
+               ![clipClientGot isEqualToString:upText]) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        // client → host
+        NSString *downText = @"client→host 文本 · C2 剪贴板";
+        [clipClient sendLocalText:downText];
+        NSDate *downDeadline = [NSDate dateWithTimeIntervalSinceNow:6.0];
+        while ([downDeadline timeIntervalSinceNow] > 0 &&
+               ![clipHostGot isEqualToString:downText]) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        printf("剪贴板闭环：host→client=%s client→host=%s（host 送达=%llu client 送达=%llu）\n",
+               clipClientGot.UTF8String ?: "(nil)", clipHostGot.UTF8String ?: "(nil)",
+               hostClipCh.messagesDelivered, clipClient.messagesDelivered);
+        BOOL clipOK = [clipClientGot isEqualToString:upText] &&
+                      [clipHostGot isEqualToString:downText] &&
+                      hostClipCh.textsSent >= 1 && clipClient.textsSent >= 1;
+        [clipClient stop];
+        if (!clipOK) {
+            fprintf(stderr, "✗ 剪贴板闭环未通过\n");
+            [host shutdown]; [client shutdown];
+            return 21;
         }
 
         // A-02 时钟同步探针由客户端进入 STREAMING 后投递到主队列，这里让主队列跑起来。

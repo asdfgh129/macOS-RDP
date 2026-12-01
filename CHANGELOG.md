@@ -4,6 +4,25 @@
 
 格式约定：以日期为版本号构成版本节（`[YYYY-MM-DD]` + 里程碑简述），节内按 **Added / Changed / Fixed / Documentation** 分类，每条附短 commit hash；分类参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，Documentation 用于纯文档提交，本文件自身的维护提交不重复列入。真机结论按 OS 分离记录在 `docs/RESULTS-BY-OS.md`，决策编号见 `docs/DECISIONS.md`。
 
+## [2026-12-01] — M4.3 文本剪贴板双向同步（C2）；C2 传输修正为 datagram 可靠分片（D-31）
+
+### Added
+
+- feat: M4.3 剪贴板（FR-11）：`ProtocolCodec` 新增 CB 消息帧（`'CB'` + ver + flags + u32 len + UTF-8，≤8 MiB）与 `'K'` 分片 datagram（DATA/ACK、transferID/fragIndex/fragCount、载荷 ≤1024B、`fragCount` ≤8192、64-bit SACK ≤128 字）编解码与拒绝路径
+- feat: `M1ClipTransfer` 应用层可靠传输：单条在飞 latest-wins、窗口 128 片、RTO 200ms→1.6s 超时重传、令牌桶 ≤4 msg/s 且 ≤8 MiB/s；接收端乱序缓存、≥5ms ACK 节奏、收齐即回全量 ACK 并应答重复 transferID
+- feat: `M1ClipboardMonitor` 200ms 轮询 `NSPasteboard.changeCount`，仅同步 `NSPasteboardTypeString`；concealed/transient/auto-generated/1Password 与文件类型跳过；最近 8 条 SHA-256 防环，远端写板先记哈希
+- feat: `M1ClipboardHostChannel`/`M1ClipboardClientChannel`：Host 侧经 `M1StreamSession.onAuxDatagram` 转收入站 C2；Client 拨 `rdp1-clip` 并在 1s/2s/4s 退避后重拨 ×3；`feature-status{opening|active|failed}` 只降级不掀会话
+- feat: 两端默认开启剪贴板（Q-08），`--no-clipboard` 关闭；Host `hostALPNs` 注册 `rdp1-clip`；Host/Client 诊断汇总与 Client JSON 新增剪贴板计数
+- test: `clipboard_selftest` 37 项（CB/`K`/ACK 往返与截断/坏 magic/越界拒绝、64 KiB 65 片闭环、丢 3 片后 RTO 重传补齐、latest-wins、敏感/文件类型过滤）；`stream_session_selftest` 新增真实 QUIC C2 双向闭环（host↔client 文本互通、双方各 1 条送达）
+
+### Changed
+
+- change: C2 由「QUIC 双向可靠流」改为「专用 `rdp1-clip` datagram 连接 + 应用层 `K` 分片/SACK」——共享 listener 的 QUIC 参数无法按 ALPN 切流模式，Network.framework 也无同连接多流 API，混合模式实测 host 侧流发送 EOPNOTSUPP（D-31）
+
+### Documentation
+
+- docs: PROTOCOL §1/§4.3/§6 记录 C2 datagram 分片格式与限额；DECISIONS 新增 D-31；M4-DESIGN §6.2/§11、SECURITY-CHECKLIST G1/G5/G6 记录 M4.3 落地与 A-11 真机验证待排
+
 ## [2026-11-30] — M4.1b 光标形状通道；M4.2 音频通道（C1/AAC-ELD/抖动缓冲）；控制面静默判定抽纯函数补单测；A-02 跨机仪器缺陷修复
 
 ### Added

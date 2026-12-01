@@ -812,6 +812,11 @@ static NSString *M1CurrentCursorBuiltinName(NSNumber **hotspotX, NSNumber **hots
     if (datagram.length == 0) return;
     // 子连接的数据不归会话层管（音频是 Host→Client 单向下行，客户端上行的包不计入 C0 分流）。
     if (transport != self.listener && transport != self.streamConn) {
+        NSString *key = transport.negotiatedALPN;
+        if (key.length > 0 && self.onAuxDatagram) {
+            self.onAuxDatagram(key, transport, datagram);
+            return;
+        }
         self.unroutedDatagrams += 1;
         return;
     }
