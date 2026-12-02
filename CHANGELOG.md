@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- fix: 临时钥匙串不再 `SecKeychainUnlock`/`SecKeychainSetSettings`——空闲 300s / 睡眠自动上锁后，二者与 TLS 签名都会等 SecurityAgent 授权，无人值守下永久阻塞（`SecKeychainSetSettings` 在 macOS 15.5 实测卡死 securityd `mach_msg`）；改为检测到上锁就 unlink 旧库、新建临时库、重导入 p12（全程无授权 UI），identity 缓存按换库代数失效；72h soak 的 13,860/13,861 轮握手超时由此根治
+- fix: 临时钥匙串不再 `SecKeychainUnlock`/`SecKeychainSetSettings`（`52080ba`）——空闲 300s / 睡眠自动上锁后，二者与 TLS 签名都会等 SecurityAgent 授权，无人值守下永久阻塞（`SecKeychainSetSettings` 在 macOS 15.5 实测卡死 securityd `mach_msg`）；改为检测到上锁就 unlink 旧库、新建临时库、重导入 p12（全程无授权 UI），identity 缓存按换库代数失效；72h soak 的 13,860/13,861 轮握手超时由此根治
 - fix: host 监听每 15s 自检钥匙串，换库后自动重建监听装载新身份（`prepareForNextSession` 同步刷新，传输队列上 `waitReady=NO` 防自锁）；客户端每次重连按代数变化重建连接参数
 - fix: 传输队列 15s 存活探针（阻塞 >10s 打印 `[致命] m1.quic.transport 队列阻塞`）；`soak-client.sh` 连续 3 轮未进 STREAMING 即写 `SOAK_ABORTED` 退出；`soak-host.sh` 记录 `queue_stalled`/`agent_log_stalled` 并自带 `caffeinate` 防睡眠；`analyze-soak.py` 把上述事件计入 FAIL
 
