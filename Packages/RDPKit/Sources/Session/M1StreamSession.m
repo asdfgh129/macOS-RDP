@@ -318,6 +318,13 @@ static NSString *M1CurrentCursorBuiltinName(NSNumber **hotspotX, NSNumber **hots
 - (void)prepareForNextSession {
     [self stopLivenessWatchdog];
     [self stopCursorReporting];
+    // 长跑 host：空闲/睡眠会让临时钥匙串上锁，旧监听身份签名会阻塞。换库并重建监听。
+    if (self.isHost && self.listener) {
+        NSError *lerr = nil;
+        if (![self.listener refreshListenerForNextSession:&lerr]) {
+            NSLog(@"[host] 监听重建失败：%@", lerr.localizedDescription ?: @"unknown");
+        }
+    }
     self.streaming = NO;
     self.error = nil;
     self.handshakeMs = 0;

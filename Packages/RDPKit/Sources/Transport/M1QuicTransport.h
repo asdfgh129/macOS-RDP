@@ -162,6 +162,14 @@ typedef NS_ENUM(NSInteger, M1QuicState) {
 // 阻塞等待 ready，超时返回 NO。仅探针/工具用，业务代码别在回调线程调。
 - (BOOL)waitUntilReadyTimeoutMs:(uint32_t)timeoutMs;
 
+// Host：会话间隙调用。临时钥匙串若已空闲置锁/睡眠上锁，换新库并重建监听，
+// 把新身份装进 TLS 配置（上锁后的旧身份做握手会等授权框并阻塞）。
+// 返回 NO 表示重建失败，监听已不可用。
+- (BOOL)refreshListenerForNextSession:(NSError * _Nullable * _Nullable)error;
+
+// 测试用：强制锁上进程私有临时钥匙串，模拟「空闲 300s / 系统睡眠」后的状态。
+- (void)simulateKeychainLockForTesting;
+
 @end
 
 // 读取 p12 身份并返回其叶子证书 SHA-256（小写 hex）。

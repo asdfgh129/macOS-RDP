@@ -89,6 +89,15 @@ def main():
     runs = [load(p) for p in sorted(glob.glob(os.path.join(cdir, "client-*.json")))]
     runs = [r for r in runs if r]
     print(f"客户端 JSON 轮次: {len(runs)}")
+    abort = os.path.join(cdir, "SOAK_ABORTED")
+    if os.path.exists(abort):
+        try:
+            with open(abort, errors="replace") as f:
+                reason = f.read().strip()
+        except OSError:
+            reason = ""
+        print(f"客户端中止标记: {reason or 'SOAK_ABORTED 存在'}")
+        hard_fail.append("客户端中途中止（SOAK_ABORTED）")
     if logstat:
         print(f"客户端日志轮次: {logstat['rounds']}（成功 {logstat['success']}，失败 {logstat['fail']}）")
         if logstat["rounds"] != len(runs):
@@ -150,10 +159,16 @@ def main():
                     events.append(parts[1])
         missing = events.count("agent_missing")
         restarted = events.count("agent_restarted")
-        host_verdict = "PASS" if (missing == 0 and restarted == 0) else "FAIL"
-        print(f"host 事件: agent_missing={missing} agent_restarted={restarted} → {host_verdict}")
+        # 队列卡死 / 日志停更：进程还在但不处理包，之前就是这样空转满 72h。
+        queue_stalled = events.count("queue_stalled")
+        log_stalled = events.count("agent_log_stalled")
+        host_verdict = "PASS" if (missing == 0 and restarted == 0
+                                  and queue_stalled == 0 and log_stalled == 0) else "FAIL"
+        print(f"host 事件: agent_missing={missing} agent_restarted={restarted} "
+              f"queue_stalled={queue_stalled} log_stalled={log_stalled} → {host_verdict}")
         if host_verdict == "FAIL":
-            hard_fail.append(f"agent_missing={missing} agent_restarted={restarted}")
+            hard_fail.append(f"agent_missing={missing} agent_restarted={restarted} "
+                             f"queue_stalled={queue_stalled} log_stalled={log_stalled}")
 
     if hard_fail:
         print("总判定: FAIL（" + "；".join(hard_fail) + "）")

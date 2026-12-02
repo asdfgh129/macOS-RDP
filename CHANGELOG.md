@@ -4,6 +4,22 @@
 
 格式约定：以日期为版本号构成版本节（`[YYYY-MM-DD]` + 里程碑简述），节内按 **Added / Changed / Fixed / Documentation** 分类，每条附短 commit hash；分类参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，Documentation 用于纯文档提交，本文件自身的维护提交不重复列入。真机结论按 OS 分离记录在 `docs/RESULTS-BY-OS.md`，决策编号见 `docs/DECISIONS.md`。
 
+## [2026-12-02] — 钥匙串自动上锁致 72h soak 全失败：改「上锁即换库」+ 队列/会话失败快报（D-32）
+
+### Fixed
+
+- fix: 临时钥匙串不再 `SecKeychainUnlock`/`SecKeychainSetSettings`——空闲 300s / 睡眠自动上锁后，二者与 TLS 签名都会等 SecurityAgent 授权，无人值守下永久阻塞（`SecKeychainSetSettings` 在 macOS 15.5 实测卡死 securityd `mach_msg`）；改为检测到上锁就 unlink 旧库、新建临时库、重导入 p12（全程无授权 UI），identity 缓存按换库代数失效；72h soak 的 13,860/13,861 轮握手超时由此根治
+- fix: host 监听每 15s 自检钥匙串，换库后自动重建监听装载新身份（`prepareForNextSession` 同步刷新，传输队列上 `waitReady=NO` 防自锁）；客户端每次重连按代数变化重建连接参数
+- fix: 传输队列 15s 存活探针（阻塞 >10s 打印 `[致命] m1.quic.transport 队列阻塞`）；`soak-client.sh` 连续 3 轮未进 STREAMING 即写 `SOAK_ABORTED` 退出；`soak-host.sh` 记录 `queue_stalled`/`agent_log_stalled` 并自带 `caffeinate` 防睡眠；`analyze-soak.py` 把上述事件计入 FAIL
+
+### Added
+
+- test: `stream_session_selftest` 新增「强制锁上临时钥匙串 → 重建监听 → 第 2 客户端接入」回归（握手 18ms）
+
+### Documentation
+
+- docs: RESULTS-BY-OS 记录 12-02 到期 FAIL 判定与新根因；DECISIONS 新增 D-32；soak README 更新判据与快报说明
+
 ## [2026-12-01] — M4.3 文本剪贴板双向同步（C2）；C2 传输修正为 datagram 可靠分片（D-31）
 
 ### Added

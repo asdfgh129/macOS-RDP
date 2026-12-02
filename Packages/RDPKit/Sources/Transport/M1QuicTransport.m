@@ -77,54 +77,79 @@ static NSString *M1DescribeEndpoint(nw_connection_t conn) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
 static SecKeychainRef gM1TempKeychain = NULL;
-
-static void M1DestroyTempKeychain(void) {
-    if (gM1TempKeychain) {
-        SecKeychainDelete(gM1TempKeychain);
-        CFRelease(gM1TempKeychain);
-        gM1TempKeychain = NULL;
-    }
-}
+static NSString *gM1TempKeychainPath = nil;
+static int gM1TempKeychainSeq = 0;
+// 换库代数：identity 缓存按它失效；listener 据此判断是否需要重建 TLS 配置。
+static unsigned long gM1TempKeychainGeneration = 0;
+// 钥匙串与 identity 缓存共用一把锁（导入会短暂持有，~50ms）。
+static os_unfair_lock gM1KeychainLock = OS_UNFAIR_LOCK_INIT;
 
 static const char *kM1TempKeychainPass = "m1rdp-ephemeral";
 
-static SecKeychainRef M1TempKeychain(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSString *path = [NSTemporaryDirectory()
-            stringByAppendingPathComponent:
-                [NSString stringWithFormat:@"m1rdp-identity-%d.keychain", getpid()]];
-        const char *pw = kM1TempKeychainPass;
-        // PID 可能被复用：上次异常退出（kill -9 / 崩溃，atexit 不执行）会留下同名文件，
-        // 此时 SecKeychainCreate 直接报「已存在」，身份就会被无谓地拒绝。先清掉残留
-        // ——文件名含本进程 PID，只可能是已死进程留下的。
-        [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
-        OSStatus st = SecKeychainCreate(path.fileSystemRepresentation,
-                                       (UInt32)strlen(pw), pw, false, NULL, &gM1TempKeychain);
-        if (st != errSecSuccess || !gM1TempKeychain) {
-            // 不降级到登录钥匙串：那条路径会写持久 ACL，之后每次签名都可能拉起
-            // SecurityAgent 授权框（用户看到的是「一直弹要密码的窗口」），见 NEG-04。
-            M1QLOG("临时钥匙串创建失败 st=%d → 身份导入将被拒绝", (int)st);
-            gM1TempKeychain = NULL;
-            return;
-        }
-        SecKeychainUnlock(gM1TempKeychain, (UInt32)strlen(pw), pw, false);
-        atexit(M1DestroyTempKeychain);
-    });
-    return gM1TempKeychain;
-}
+static void M1ClearIdentityCacheLocked(void);
 
-// 旧式临时钥匙串会按空闲时间自动上锁。签名发生在 TLS 握手内部，锁上后 securityd
-// 会弹 SecurityAgent 并永久阻塞，所以在每次连接开始前静默续解一次（NEG-05）。
-static void M1UnlockTempKeychain(void) {
-    SecKeychainRef kc = M1TempKeychain();
-    if (kc) {
-        SecKeychainUnlock(kc, (UInt32)strlen(kM1TempKeychainPass), kM1TempKeychainPass, false);
+static void M1DestroyTempKeychain(void) {
+    // 退出时只删文件：SecKeychainDelete 在上锁的库上会走授权流程，可能永远不返回。
+    if (gM1TempKeychainPath) {
+        [[NSFileManager defaultManager] removeItemAtPath:gM1TempKeychainPath error:NULL];
     }
 }
 
-static SecIdentityRef M1CopyIdentity(NSString *path, NSString *password,
-                                    NSError * _Nullable * _Nullable error) {
+// 调用方须持有 gM1KeychainLock。
+// 新建的钥匙串天生处于解锁态，这里绝不调用 SecKeychainUnlock/SetSettings：
+// 二者在无人值守环境里会等 SecurityAgent 授权。macOS 15.5 实测
+// SecKeychainSetSettings 直接卡在 securityd 的 mach_msg 里永不返回。
+static SecKeychainRef M1CreateTempKeychainLocked(void) {
+    static BOOL atexitRegistered = NO;
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"m1rdp-identity-%d-%d.keychain", getpid(), ++gM1TempKeychainSeq]];
+    const char *pw = kM1TempKeychainPass;
+    [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+    SecKeychainRef kc = NULL;
+    OSStatus st = SecKeychainCreate(path.fileSystemRepresentation,
+                                    (UInt32)strlen(pw), pw, false, NULL, &kc);
+    if (st != errSecSuccess || !kc) {
+        // 不降级到登录钥匙串：那条路径会写持久 ACL，之后每次签名都可能拉起
+        // SecurityAgent 授权框（用户看到的是「一直弹要密码的窗口」），见 NEG-04。
+        M1QLOG("临时钥匙串创建失败 st=%d → 身份导入将被拒绝", (int)st);
+        return NULL;
+    }
+    gM1TempKeychain = kc;
+    gM1TempKeychainPath = [path copy];
+    gM1TempKeychainGeneration++;
+    if (!atexitRegistered) {
+        atexitRegistered = YES;
+        atexit(M1DestroyTempKeychain);
+    }
+    return kc;
+}
+
+// 调用方须持有 gM1KeychainLock。钥匙串空闲 300s / 系统睡眠会自动上锁，
+// 上锁后用它签名会等授权框（实测返回 -128 或永久阻塞），旧代码的「续解」
+// 本身也会卡死传输队列（72h soak 全失败根因）。这里换新库并清 identity 缓存，
+// 全程不触发任何授权 UI。
+// 返回 YES = 换过库（调用方需重建 listener/参数以装载新身份）。
+static BOOL M1RecycleTempKeychainLocked(void) {
+    if (!gM1TempKeychain) return M1CreateTempKeychainLocked() != NULL;
+    SecKeychainStatus status = 0;
+    OSStatus st = SecKeychainGetStatus(gM1TempKeychain, &status);
+    if (st == errSecSuccess && (status & kSecUnlockStateStatus)) return NO;
+    M1QLOG("临时钥匙串已上锁（st=%d status=0x%x）→ 换新库，不续解",
+           (int)st, (unsigned)status);
+    if (gM1TempKeychainPath) {
+        [[NSFileManager defaultManager] removeItemAtPath:gM1TempKeychainPath error:NULL];
+    }
+    CFRelease(gM1TempKeychain);
+    gM1TempKeychain = NULL;
+    gM1TempKeychainPath = nil;
+    M1ClearIdentityCacheLocked();
+    M1CreateTempKeychainLocked();
+    return YES;
+}
+
+// 调用方须持有 gM1KeychainLock（导入与换库互斥，避免导入到正被 unlink 的库）。
+static SecIdentityRef M1CopyIdentityLocked(NSString *path, NSString *password,
+                                           NSError * _Nullable * _Nullable error) {
     NSData *p12 = [NSData dataWithContentsOfFile:path];
     if (p12.length == 0) {
         if (error) *error = M1QuicErr(M1QuicErrorIdentityUnusable,
@@ -149,7 +174,7 @@ static SecIdentityRef M1CopyIdentity(NSString *path, NSString *password,
     // 只允许导入进程私有钥匙串。宁可这次握手失败，也不能回退到登录钥匙串——
     // 回退会留下带持久 ACL 的私钥条目，表现为反复弹出无密码的「允许签名」授权框，
     // 并且每次重建二进制都会再来一次。
-    SecKeychainRef kc = M1TempKeychain();
+    SecKeychainRef kc = gM1TempKeychain;
     if (!kc) {
         if (access) CFRelease(access);
         if (error) *error = M1QuicErr(M1QuicErrorIdentityUnusable,
@@ -193,11 +218,20 @@ static SecIdentityRef M1CopyIdentity(NSString *path, NSString *password,
 typedef struct {
     void *key;          // CFStringRef
     SecIdentityRef ident;
+    unsigned long generation;   // 换库后整条缓存作废
 } M1IdentityCacheEntry;
 
-static os_unfair_lock gIdLock = OS_UNFAIR_LOCK_INIT;
 static M1IdentityCacheEntry gIdCache[4];
 static size_t gIdCacheCount = 0;
+
+// 调用方须持有 gM1KeychainLock。
+static void M1ClearIdentityCacheLocked(void) {
+    for (size_t i = 0; i < gIdCacheCount; i++) {
+        if (gIdCache[i].key) CFRelease(gIdCache[i].key);
+        if (gIdCache[i].ident) CFRelease(gIdCache[i].ident);
+    }
+    gIdCacheCount = 0;
+}
 
 static SecIdentityRef M1CopyIdentityCached(NSString *path, NSString *password,
                                            NSError * _Nullable * _Nullable error) {
@@ -206,26 +240,25 @@ static SecIdentityRef M1CopyIdentityCached(NSString *path, NSString *password,
                      (unsigned long long)[st fileSize],
                      [[st fileModificationDate] timeIntervalSince1970]];
 
-    os_unfair_lock_lock(&gIdLock);
+    os_unfair_lock_lock(&gM1KeychainLock);
+    // 每次取用前先确认临时库仍解锁；上锁就换新库（缓存随之清空）。
+    M1RecycleTempKeychainLocked();
     for (size_t i = 0; i < gIdCacheCount; i++) {
-        if ([(__bridge NSString *)gIdCache[i].key isEqualToString:key]) {
+        if (gIdCache[i].generation == gM1TempKeychainGeneration &&
+            [(__bridge NSString *)gIdCache[i].key isEqualToString:key]) {
             SecIdentityRef hit = (SecIdentityRef)CFRetain(gIdCache[i].ident);
-            os_unfair_lock_unlock(&gIdLock);
+            os_unfair_lock_unlock(&gM1KeychainLock);
             return hit;
         }
     }
-    os_unfair_lock_unlock(&gIdLock);
-
-    SecIdentityRef fresh = M1CopyIdentity(path, password, error);
-    if (!fresh) return NULL;
-
-    os_unfair_lock_lock(&gIdLock);
-    if (gIdCacheCount < 4) {
+    SecIdentityRef fresh = M1CopyIdentityLocked(path, password, error);
+    if (fresh && gIdCacheCount < 4) {
         gIdCache[gIdCacheCount].key = (void *)CFBridgingRetain(key);
         gIdCache[gIdCacheCount].ident = (SecIdentityRef)CFRetain(fresh);
+        gIdCache[gIdCacheCount].generation = gM1TempKeychainGeneration;
         gIdCacheCount++;
     }
-    os_unfair_lock_unlock(&gIdLock);
+    os_unfair_lock_unlock(&gM1KeychainLock);
     return fresh;   // 调用方持有 +1
 }
 
@@ -352,10 +385,17 @@ static double M1QuicMonotonicMs(void) {
 
 @property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, strong) nw_listener_t listener;
+// 重建监听时递增：旧 listener 的迟到状态回调不得改写新监听的状态。
+@property (nonatomic, assign) NSUInteger listenerGen;
 @property (nonatomic, strong) nw_connection_t conn;
 @property (nonatomic, strong) NSCondition *readyCond;
 @property (nonatomic, assign) BOOL readyFlag;
 @property (nonatomic, strong) NSError *failError;
+// 监听队列存活探针：任何阻塞调用卡住 m1.quic.transport 时，收包/握手全部停摆，
+// 但进程看起来仍然“活着”。每 15s 投递一次空 block，>10s 未执行即打印致命日志，
+// 供 soak/运维及时发现（72h soak 曾因钥匙串续解卡死该队列而静默空转 3 天）。
+@property (nonatomic, strong, nullable) dispatch_source_t queueWatchdog;
+@property (nonatomic, assign) BOOL queueStallReported;
 
 @property (nonatomic, strong) nw_parameters_t baseParams;   // 重试要复用同一份参数
 @property (nonatomic, assign) NSUInteger connGeneration;    // 每次重连 +1，丢弃过期回调
@@ -579,88 +619,12 @@ static double M1QuicMonotonicMs(void) {
     }
 
     if (self.isListener) {
-        // 必须显式指定端口：nw_listener_create(params) 会完全忽略 init 里传的 port，
-        // 每次分到随机端口（实测 --port 46600 实际监听 61174）。单机环回靠 port-file
-        // 传端口还能糊过去，跨机就不行——防火墙规则和人工抄写都要求端口固定。
-        char portStr[8];
-        snprintf(portStr, sizeof(portStr), "%u", (unsigned)self.port);
-        nw_listener_t l = nw_listener_create_with_port(portStr, params);
-        if (!l) {
-            [self transitionFailed:M1QuicErr(M1QuicErrorListenerFailed, @"nw_listener_create 失败")];
+        NSError *lerr = nil;
+        if (![self installListenerWithParams:params port:self.port error:&lerr]) {
+            [self transitionFailed:lerr];
             return;
         }
-        self.listener = l;
-        nw_listener_set_queue(l, self.queue);
-        __weak typeof(self) weakSelf = self;
-        nw_listener_set_state_changed_handler(l, ^(nw_listener_state_t st, nw_error_t e) {
-            M1QuicTransport *strong = weakSelf;
-            if (!strong) return;
-            switch (st) {
-                case nw_listener_state_ready: {
-                    uint16_t p = nw_listener_get_port(strong.listener);
-                    M1QLOG("listener ready port=%u", (unsigned)p);
-                    strong.listenPort = p;
-                    strong.state = M1QuicStateReady;
-                    [strong.readyCond lock];
-                    strong.readyFlag = YES;
-                    [strong.readyCond broadcast];
-                    [strong.readyCond unlock];
-                    if ([strong.delegate respondsToSelector:@selector(quicTransportDidBecomeReady:)]) {
-                        [strong.delegate quicTransportDidBecomeReady:strong];
-                    }
-                    break;
-                }
-                case nw_listener_state_failed:
-                    M1QLOG("listener FAILED %s", M1DescribeNWError(e).UTF8String);
-                    [strong transitionFailed:M1QuicErr(M1QuicErrorListenerFailed,
-                        [NSString stringWithFormat:@"监听失败：%@",
-                         e ? @(nw_error_get_error_code(e)).stringValue : @"unknown"])];
-                    break;
-                case nw_listener_state_cancelled:
-                    strong.state = M1QuicStateCancelled;
-                    break;
-                default:
-                    break;
-            }
-        });
-        nw_listener_set_new_connection_handler(l, ^(nw_connection_t conn) {
-            M1QuicTransport *strong = weakSelf;
-            if (!strong) return;
-            BOOL multi = strong.alpns.count > 1;
-            if (!multi) {
-                // 单 ALPN 兼容语义：已有一条就丢新的（单客户端模型）。
-                if (strong.acceptedConnection) {
-                    nw_connection_cancel(conn);
-                    return;
-                }
-            } else if (strong.acceptedChildren.count >= 8) {
-                // 多 ALPN 上限保护：最多同时跟踪 8 条入站（3 条正常 + 重试余量）。
-                M1QLOG("inbound 连接数超上限，丢弃来自 %s 的新连接",
-                       M1DescribeEndpoint(conn).UTF8String);
-                nw_connection_cancel(conn);
-                return;
-            }
-            M1QLOG("inbound connection accepted");
-            M1QuicTransport *child = [[M1QuicTransport alloc] initWithAcceptedConnection:conn
-                                                                                   alpn:strong.alpn
-                                                                             verifyPeer:strong.verifyPeer];
-            child.delegate = strong.delegate;   // 上层只跟 listener 对象打交道
-            child.parentListener = strong;
-            child.peerDescription = M1DescribeEndpoint(conn);
-            @synchronized (strong) {
-                [strong.acceptedChildren addObject:child];
-            }
-            M1QLOG("inbound connection from %s", child.peerDescription.UTF8String ?: "?");
-            [child beginConnection];
-            if (!multi) {
-                strong.acceptedConnection = child;
-                if ([strong.delegate respondsToSelector:@selector(quicTransport:didAcceptConnection:)]) {
-                    [strong.delegate quicTransport:strong didAcceptConnection:child];
-                }
-            }
-            // 多 ALPN：等 TLS 协商出 ALPN 再交给上层（registerAcceptedChild:）。
-        });
-        nw_listener_start(l);
+        [self startQueueWatchdog];
         return;
     }
 
@@ -669,11 +633,203 @@ static double M1QuicMonotonicMs(void) {
     [self startClientAttempt];
 }
 
+// 安装（或重装）监听。固定端口必须保持不变：跨机客户端与防火墙规则都写死了端口。
+// 端口释放是异步的——旧 listener cancel 后立刻绑定可能拿到 nil，这里短重试。
+- (BOOL)installListenerWithParams:(nw_parameters_t)params
+                             port:(uint16_t)port
+                            error:(NSError **)error {
+    self.listenerGen += 1;
+    NSUInteger gen = self.listenerGen;
+    nw_listener_t l = NULL;
+    for (int i = 0; i < 40 && !l; i++) {
+        // 必须显式指定端口：nw_listener_create(params) 会完全忽略 init 里传的 port，
+        // 每次分到随机端口（实测 --port 46600 实际监听 61174）。
+        char portStr[8];
+        snprintf(portStr, sizeof(portStr), "%u", (unsigned)port);
+        l = nw_listener_create_with_port(portStr, params);
+        if (!l) usleep(50 * 1000);
+    }
+    if (!l) {
+        if (error) *error = M1QuicErr(M1QuicErrorListenerFailed, @"nw_listener_create 失败");
+        return NO;
+    }
+    self.listener = l;
+    nw_listener_set_queue(l, self.queue);
+    __weak typeof(self) weakSelf = self;
+    nw_listener_set_state_changed_handler(l, ^(nw_listener_state_t st, nw_error_t e) {
+        M1QuicTransport *strong = weakSelf;
+        if (!strong) return;
+        if (strong.listenerGen != gen) return;   // 旧 listener 的迟到回调
+        switch (st) {
+            case nw_listener_state_ready: {
+                uint16_t p = nw_listener_get_port(strong.listener);
+                M1QLOG("listener ready port=%u", (unsigned)p);
+                strong.listenPort = p;
+                strong.state = M1QuicStateReady;
+                [strong.readyCond lock];
+                strong.readyFlag = YES;
+                [strong.readyCond broadcast];
+                [strong.readyCond unlock];
+                if ([strong.delegate respondsToSelector:@selector(quicTransportDidBecomeReady:)]) {
+                    [strong.delegate quicTransportDidBecomeReady:strong];
+                }
+                break;
+            }
+            case nw_listener_state_failed:
+                M1QLOG("listener FAILED %s", M1DescribeNWError(e).UTF8String);
+                [strong transitionFailed:M1QuicErr(M1QuicErrorListenerFailed,
+                    [NSString stringWithFormat:@"监听失败：%@",
+                     e ? @(nw_error_get_error_code(e)).stringValue : @"unknown"])];
+                break;
+            case nw_listener_state_cancelled:
+                strong.state = M1QuicStateCancelled;
+                break;
+            default:
+                break;
+        }
+    });
+    nw_listener_set_new_connection_handler(l, ^(nw_connection_t conn) {
+        M1QuicTransport *strong = weakSelf;
+        if (!strong) return;
+        BOOL multi = strong.alpns.count > 1;
+        if (!multi) {
+            // 单 ALPN 兼容语义：已有一条就丢新的（单客户端模型）。
+            if (strong.acceptedConnection) {
+                nw_connection_cancel(conn);
+                return;
+            }
+        } else if (strong.acceptedChildren.count >= 8) {
+            // 多 ALPN 上限保护：最多同时跟踪 8 条入站（3 条正常 + 重试余量）。
+            M1QLOG("inbound 连接数超上限，丢弃来自 %s 的新连接",
+                   M1DescribeEndpoint(conn).UTF8String);
+            nw_connection_cancel(conn);
+            return;
+        }
+        M1QLOG("inbound connection accepted");
+        M1QuicTransport *child = [[M1QuicTransport alloc] initWithAcceptedConnection:conn
+                                                                               alpn:strong.alpn
+                                                                         verifyPeer:strong.verifyPeer];
+        child.delegate = strong.delegate;   // 上层只跟 listener 对象打交道
+        child.parentListener = strong;
+        child.peerDescription = M1DescribeEndpoint(conn);
+        @synchronized (strong) {
+            [strong.acceptedChildren addObject:child];
+        }
+        M1QLOG("inbound connection from %s", child.peerDescription.UTF8String ?: "?");
+        [child beginConnection];
+        if (!multi) {
+            strong.acceptedConnection = child;
+            if ([strong.delegate respondsToSelector:@selector(quicTransport:didAcceptConnection:)]) {
+                [strong.delegate quicTransport:strong didAcceptConnection:child];
+            }
+        }
+        // 多 ALPN：等 TLS 协商出 ALPN 再交给上层（registerAcceptedChild:）。
+    });
+    [self.readyCond lock];
+    self.readyFlag = NO;
+    [self.readyCond unlock];
+    nw_listener_start(l);
+    return YES;
+}
+
+// Host：临时钥匙串若已被换掉（因空闲/睡眠上锁），旧 TLS 身份签名会阻塞，
+// 必须把新身份装进监听配置。只能在会话间隙调用；已建立的子连接不受影响。
+- (BOOL)refreshListenerForNextSession:(NSError **)error {
+    if (!self.isListener) return YES;
+    os_unfair_lock_lock(&gM1KeychainLock);
+    unsigned long before = gM1TempKeychainGeneration;
+    M1RecycleTempKeychainLocked();
+    unsigned long after = gM1TempKeychainGeneration;
+    os_unfair_lock_unlock(&gM1KeychainLock);
+    if (after == before) return YES;
+    // 调用方在会话间隙（非传输队列），可以等监听 ready 再返回。
+    return [self reinstallListenerWithError:error waitReady:YES];
+}
+
+// waitReady=NO 只能用于传输队列上调用：ready 回调也要投递到该队列，
+// 在那里同步等待会把自己堵死。
+- (BOOL)reinstallListenerWithError:(NSError **)error waitReady:(BOOL)waitReady {
+    uint16_t port = self.listenPort ? self.listenPort : self.port;
+    M1QLOG("钥匙串已更换 → 重建监听以装载新身份（port=%u）", (unsigned)port);
+    self.listenerGen += 1;   // 先作废旧 handler：其 cancelled 回调不得改写新状态
+    nw_listener_t old = self.listener;
+    self.listener = nil;
+    if (old) nw_listener_cancel(old);
+    self.state = M1QuicStatePreparing;
+    NSError *perr = nil;
+    nw_parameters_t params = [self makeParametersWithError:&perr];
+    if (!params) {
+        if (error) *error = perr;
+        [self transitionFailed:perr];
+        return NO;
+    }
+    if (![self installListenerWithParams:params port:port error:&perr]) {
+        if (error) *error = perr;
+        [self transitionFailed:perr];
+        return NO;
+    }
+    if (!waitReady) return YES;   // 传输队列上：交给 state_changed 回调置 Ready
+    BOOL ok = [self waitUntilReadyTimeoutMs:8000];
+    if (!ok) {
+        if (error) *error = self.failError
+            ?: M1QuicErr(M1QuicErrorListenerFailed, @"监听重装后未 ready");
+        return NO;
+    }
+    M1QLOG("监听已重建（port=%u），可接下一轮", (unsigned)self.listenPort);
+    return YES;
+}
+
+// 监听期间每 15s 由看门狗投递到传输队列：系统睡眠/空闲 300s 会把临时钥匙串
+// 上锁；一旦上锁，listener 里缓存的旧身份做新握手时会等授权框并阻塞。
+// 这里换新库并重建监听，全程不触发授权 UI。
+- (void)maintainTempKeychain {
+    if (!self.isListener || self.state != M1QuicStateReady) return;
+    os_unfair_lock_lock(&gM1KeychainLock);
+    unsigned long before = gM1TempKeychainGeneration;
+    M1RecycleTempKeychainLocked();
+    unsigned long after = gM1TempKeychainGeneration;
+    os_unfair_lock_unlock(&gM1KeychainLock);
+    if (after == before) return;
+    NSError *err = nil;
+    // 这里就在传输队列上：等待 ready 会卡死投递 ready 回调的同一队列。
+    if (![self reinstallListenerWithError:&err waitReady:NO]) {
+        M1QLOG("监听自动重建失败：%s", err.localizedDescription.UTF8String ?: "?");
+    }
+}
+
+- (void)simulateKeychainLockForTesting {
+    os_unfair_lock_lock(&gM1KeychainLock);
+    if (!gM1TempKeychain) M1CreateTempKeychainLocked();
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    OSStatus st = gM1TempKeychain ? SecKeychainLock(gM1TempKeychain) : (OSStatus)-1;
+#pragma clang diagnostic pop
+    os_unfair_lock_unlock(&gM1KeychainLock);
+    M1QLOG("测试：临时钥匙串强制上锁 st=%d", (int)st);
+}
+
 // 客户端建立/重建连接。每次尝试建新 nw_connection 并重新挂handler，用 generation 丢弃旧回调。
 - (void)startClientAttempt {
     self.connectAttempts += 1;
     self.connGeneration += 1;
     NSUInteger gen = self.connGeneration;
+
+    // 长时间重连（>300s 或跨睡眠）：钥匙串可能已上锁，旧 baseParams 里的身份
+    // 签名会阻塞。上锁就换新库，并用新身份重建参数。
+    os_unfair_lock_lock(&gM1KeychainLock);
+    unsigned long kcBefore = gM1TempKeychainGeneration;
+    M1RecycleTempKeychainLocked();
+    unsigned long kcAfter = gM1TempKeychainGeneration;
+    os_unfair_lock_unlock(&gM1KeychainLock);
+    if (kcAfter != kcBefore || !self.baseParams) {
+        NSError *perr = nil;
+        nw_parameters_t fresh = [self makeParametersWithError:&perr];
+        if (!fresh) {
+            [self transitionFailed:perr ?: M1QuicErr(M1QuicErrorIdentityUnusable, @"重建连接参数失败")];
+            return;
+        }
+        self.baseParams = fresh;
+    }
 
     NSString *portStr = [NSString stringWithFormat:@"%u", (unsigned)self.port];
     nw_endpoint_t ep = nw_endpoint_create_host(self.host.UTF8String, portStr.UTF8String);
@@ -724,8 +880,9 @@ static double M1QuicMonotonicMs(void) {
 }
 
 // 给已有 nw_connection_t 装 handler 并 start（客户端 / 入站连接共用）。
+// 注意：这里跑在 m1.quic.transport 串行队列上，绝不能做可能阻塞的系统调用
+// （钥匙串解锁/授权框/网络等待）——一旦阻塞，监听与所有在飞连接一起停摆。
 - (void)beginConnection {
-    M1UnlockTempKeychain();
     nw_connection_set_queue(self.conn, self.queue);
     __weak typeof(self) weakSelf = self;
     NSUInteger gen = self.connGeneration;   // 被看门狗作废的连接，其回调一律忽略
@@ -889,7 +1046,50 @@ static double M1QuicMonotonicMs(void) {
     if (cleared) M1QLOG("accepted connection 结束，重新允许接入");
 }
 
+// 监听队列存活探针。只在 listener 上启用：入站 accept 与全部 QUIC 回调都在
+// m1.quic.transport 上，队列一旦被阻塞，宿主会“活着但不回包”，客户端只看到握手超时。
+- (void)startQueueWatchdog {
+    if (!self.isListener || self.queueWatchdog) return;
+    dispatch_queue_t wq = dispatch_queue_create("m1.quic.watchdog", DISPATCH_QUEUE_SERIAL);
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, wq);
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC),
+                              15 * NSEC_PER_SEC, 1 * NSEC_PER_SEC);
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(t, ^{
+        M1QuicTransport *s = weakSelf;
+        if (!s) return;
+        // 顺手检查临时钥匙串：上锁就换库并重建监听（见 maintainTempKeychain）。
+        if (s.isListener) dispatch_async(s.queue, ^{ [s maintainTempKeychain]; });
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        dispatch_async(s.queue, ^{ dispatch_semaphore_signal(sem); });
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0) {
+            if (!s.queueStallReported) {
+                s.queueStallReported = YES;
+                fprintf(stderr, "[致命] m1.quic.transport 队列阻塞 >10s：监听/收包已停摆，需重启进程\n");
+                fflush(stderr);
+            }
+        } else if (s.queueStallReported) {
+            s.queueStallReported = NO;
+            fprintf(stderr, "[恢复] m1.quic.transport 队列已恢复响应\n");
+            fflush(stderr);
+        }
+    });
+    self.queueWatchdog = t;
+    dispatch_resume(t);
+}
+
+- (void)stopQueueWatchdog {
+    dispatch_source_t t = self.queueWatchdog;
+    self.queueWatchdog = nil;
+    if (t) dispatch_source_cancel(t);
+}
+
+- (void)dealloc {
+    [self stopQueueWatchdog];
+}
+
 - (void)cancel {
+    [self stopQueueWatchdog];
     [self rearmParentListener];
     if (self.listener) {
         nw_listener_cancel(self.listener);

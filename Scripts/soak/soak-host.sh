@@ -17,6 +17,16 @@ echo "ts,process,pid,cpu_pct,rss_kb" > "$OUT/host-rss.csv"
 echo "ts,ws_pid" > "$OUT/ws-pid.csv"
 echo "ts,event,detail" > "$OUT/host-events.csv"
 
+# 宿主睡眠会触发钥匙串 lock-on-sleep（agent 已能在唤醒后换库重建监听，但
+# 无人值守 soak 直接阻止睡眠更省事）。SOAK_NO_CAFFEINATE=1 可关闭。
+CAFF_PID=""
+if [ "${SOAK_NO_CAFFEINATE:-0}" != "1" ]; then
+    caffeinate -d -i -s -u -t $((HOURS * 3600 + 600)) >/dev/null 2>&1 &
+    CAFF_PID=$!
+    trap 'kill "$CAFF_PID" 2>/dev/null' EXIT
+    echo "已起 caffeinate(-d -i -s -u) pid=${CAFF_PID}，阻止宿主睡眠/屏睡/空闲锁屏"
+fi
+
 echo "=== soak-host $(date '+%F %T') | $(sw_vers -productVersion) / $(sysctl -n hw.model) | 目标 ${HOURS}h | 输出 $OUT"
 
 HOST_PROCS="veild-host-agent WindowServer"
@@ -46,6 +56,13 @@ sample() {
 DEADLINE=$(( $(date +%s) + HOURS*3600 ))
 LAST_WS_LOG=0
 LAST_AGENT_PID=""
+# 队列卡死/日志停更监测：agent 活着但不再处理包时，日志也会停止增长
+# （等待对端每 10s 一条的心跳）。6 分钟不增长即记事件，配合 agent 内的
+# m1.quic.transport 阻塞自检，避免再次出现「跑满 72h 才发现全失败」。
+AGENT_LOG="${SOAK_AGENT_LOG:-/tmp/veild-host.log}"
+LAST_LOG_SIZE=0
+LAST_GROW_TS=$(date +%s)
+LAST_STALL_NOTE=0
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     sample
     now=$(date +%s)
@@ -56,6 +73,31 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
         [ -n "$LAST_AGENT_PID" ] && echo "$now,agent_restarted,pid=$agent_pid prev=$LAST_AGENT_PID" >> "$OUT/host-events.csv"
         LAST_AGENT_PID="$agent_pid"
     fi
+    log_size=0
+    if [ -f "$AGENT_LOG" ]; then
+        log_size=$(stat -f %z "$AGENT_LOG" 2>/dev/null || echo 0)
+        if [ "$log_size" -gt "$LAST_LOG_SIZE" ]; then
+            LAST_LOG_SIZE=$log_size
+            LAST_GROW_TS=$now
+        fi
+        if grep -q "队列阻塞" "$AGENT_LOG" 2>/dev/null; then
+            if [ $((now - LAST_STALL_NOTE)) -ge 600 ]; then
+                LAST_STALL_NOTE=$now
+                echo "$now,queue_stalled,agent_pid=$agent_pid" >> "$OUT/host-events.csv"
+            fi
+        fi
+        if [ -n "$agent_pid" ] && [ $((now - LAST_GROW_TS)) -ge 360 ] \
+           && [ $((now - LAST_STALL_NOTE)) -ge 600 ]; then
+            LAST_STALL_NOTE=$now
+            echo "$now,agent_log_stalled,no_growth_s=$((now - LAST_GROW_TS)) bytes=$log_size" \
+                >> "$OUT/host-events.csv"
+        fi
+    fi
+    accepts=$(grep -c "已接受连接" "$AGENT_LOG" 2>/dev/null || true)
+    accepts=${accepts:-0}
+    printf 'time=%s agent_pid=%s accepts=%s log_bytes=%s ws_pid=%s\n' \
+        "$(date '+%F %T')" "${agent_pid:-0}" "$accepts" "$log_size" \
+        "$(pgrep -n -x WindowServer || echo 0)" > "$OUT/host-status.txt"
     if [ $((now - LAST_WS_LOG)) -ge 600 ]; then
         echo "$now,$(pgrep -n -x WindowServer || echo 0)" >> "$OUT/ws-pid.csv"
         LAST_WS_LOG=$now

@@ -387,9 +387,49 @@ int main(int argc, const char *argv[]) {
             [host shutdown]; [client shutdown];
             return 7;
         }
+        // 常驻服务回归：首个客户端离开后，宿主必须还能接受第二个客户端。
+        // 72h soak 曾因钥匙串续解阻塞传输队列，首轮之后再也接不了新连接——
+        // 这里把「拆旧客户端 → prepareForNextSession → 新客户端接入」固定成必测项。
+        [client shutdown];
+        NSDate *hostCloseDeadline = [NSDate dateWithTimeIntervalSinceNow:8.0];
+        while ([hostCloseDeadline timeIntervalSinceNow] > 0 && host.streaming) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        if (host.streaming) {
+            fprintf(stderr, "✗ 首个客户端退出后 host 仍认为会话在线\n");
+            [host shutdown];
+            return 22;
+        }
+        // 复现真实长跑场景：空闲 300s/系统睡眠后临时钥匙串自动上锁。
+        // 修复前，下一轮 host 用旧身份签名会等授权框（-128/永久阻塞）；修复后
+        // refreshListenerForNextSession 会换新库并重装监听，第 2 个客户端照常接入。
+        [host.listener simulateKeychainLockForTesting];
+        [host prepareForNextSession];
+        if (host.listener.state != M1QuicStateReady) {
+            fprintf(stderr, "✗ 模拟上锁后监听未重建（state=%d）\n", (int)host.listener.state);
+            [host shutdown];
+            return 24;
+        }
+        printf("模拟钥匙串上锁：监听已换新身份重建\n");
+        M1StreamClientNode *client2 = [M1StreamClientNode new];
+        client2.identityPath = identity;
+        client2.identityPass = pass;
+        client2.expectedFingerprint = fp;
+        client2.features = @[ M1FeatureCursor, M1FeatureClipboard ];
+        if (![client2 startAsClientTo:@"127.0.0.1" port:host.port timeout:12000 error:&err] ||
+            !WaitForStreaming(host, 10) ||
+            ![client2 waitForStreamingTimeoutMs:10000]) {
+            fprintf(stderr, "✗ 第二个客户端未接入：%s\n",
+                    (err ?: host.error ?: client2.error).localizedDescription.UTF8String ?: "unknown");
+            [client2 shutdown]; [host shutdown];
+            return 23;
+        }
+        printf("顺序接入：第 2 个客户端 STREAMING（handshake=%.1fms）\n", client2.handshakeMs);
+        [client2 shutdown];
+
         printf("STREAM SESSION SELFTEST PASS\n");
         [host shutdown];
-        [client shutdown];
     }
     return 0;
 }

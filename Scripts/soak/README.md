@@ -10,9 +10,9 @@
 
 | 文件 | 跑在哪 | 作用 |
 |---|---|---|
-| `soak-client.sh` | client | 循环起 `VeilRD --connect --reconnect` 会话（每轮 30min），落每轮 JSON + 日志 + RSS 采样；自带 `caffeinate -d -i -u` 防屏睡 |
-| `soak-host.sh` | host | 每 60s 采 `veild-host-agent` / `WindowServer`（+ `SOAK_EXTRA_PROCS`）的 CPU+RSS，每 10min 记 WindowServer PID，agent 消失/重生记事件 |
-| `analyze-soak.py` | 任意 | 汇总：JSON 轮次 + **按 `client-*.log` 统计成功/失败轮次**、重连、丢帧率、控制面最大间隔、内存斜率、WindowServer 是否重启过；任一轮握手失败即 `总判定: FAIL` |
+| `soak-client.sh` | client | 循环起 `VeilRD --connect --reconnect` 会话（每轮 30min），落每轮 JSON + 日志 + RSS 采样；自带 `caffeinate -d -i -u` 防屏睡；**连续 3 轮未进 STREAMING 即写 `SOAK_ABORTED` 退出**（`SOAK_MAX_FAIL_STREAK` 可调），每轮状态落 `status.txt` |
+| `soak-host.sh` | host | 每 60s 采 `veild-host-agent` / `WindowServer`（+ `SOAK_EXTRA_PROCS`）的 CPU+RSS，每 10min 记 WindowServer PID，agent 消失/重生记事件；**`/tmp/veild-host.log` 6 分钟不增长记 `agent_log_stalled`、出现「队列阻塞」记 `queue_stalled`**；每小时 `host-status.txt`；自带 `caffeinate -d -i -s -u` 防睡眠/空闲锁屏（`SOAK_NO_CAFFEINATE=1` 关闭） |
+| `analyze-soak.py` | 任意 | 汇总：JSON 轮次 + **按 `client-*.log` 统计成功/失败轮次**、重连、丢帧率、控制面最大间隔、内存斜率、WindowServer 是否重启过；`SOAK_ABORTED`、host 的 `queue_stalled`/`agent_log_stalled` 与任一轮握手失败均判 `总判定: FAIL` |
 
 ## 前置条件（缺一项 soak 就会给出假结论）
 
@@ -53,6 +53,7 @@ python3 Scripts/soak/analyze-soak.py /tmp/veilrd-soak /tmp/veild-soak
 - WindowServer PID 全程不变（一旦变化即拖挂事故，需按 RESULTS-BY-OS 记录）
 - 丢帧率不随时间恶化；控制面最大间隔 < 8000ms（熔断阈值）
 - 任何 SPI 挂起 8s 内熔断：日志中出现 `显示配置事务` 超时后进程不得再发起显示事务
-- `host-events.csv` 里 `agent_missing` / `agent_restarted` 应为 0 条（无人值守可靠性）
-- 客户端日志轮次应有失败 0 条（成功数 ≈ 日志轮次数）；`总判定` 必须是 PASS
+- `host-events.csv` 里 `agent_missing` / `agent_restarted` / `queue_stalled` / `agent_log_stalled` 均应为 0 条（无人值守可靠性）
+- 客户端日志轮次应有失败 0 条（成功数 ≈ 日志轮次数），且不得出现 `SOAK_ABORTED`；`总判定` 必须是 PASS
+- 传输队列存活探针：host 日志出现 `[致命] m1.quic.transport 队列阻塞` 即视为失败（进程活着但不再回包）
 - 注意：`soak-host.sh` 用 `pgrep -n -x veild-host-agent` 采样，若同时存在 guardian 子进程会采到 guardian；此时 RSS 斜率与 `host-events.csv` 不能证明主 agent 存活，需结合 `/tmp/veild-host.log` 复核

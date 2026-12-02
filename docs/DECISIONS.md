@@ -1203,6 +1203,22 @@ M1-A 打通了跨进程推流，但客户端只会把解码帧写成 PNG——�
 
 ---
 
+## D-32 临时钥匙串「上锁即换库」，传输队列上禁止任何可能阻塞的钥匙串调用（2026-12-02，修订 NEG-05 的「每连接续解」）
+
+**背景**：72h soak 第二轮（11-29 20:48 起跑）13,860/13,861 轮握手超时。`sample` 显示 host 主 agent 卡在 `m1.quic.transport` 上的 `SecKeychainUnlock`（`beginConnection` 的每连接续解）。根因：进程私有临时钥匙串默认空闲 300s 自动上锁、系统睡眠也上锁（`SecKeychainCreate` 无法在创建时关闭）；上锁后 `SecKeychainUnlock` 与 TLS 签名都会等 SecurityAgent 授权，无人值守时永久阻塞。而 host listener 在进程启动时把 `SecIdentity` 绑进 TLS 配置、全生命周期复用，所以首轮之后再无握手能完成。另实测 macOS 15.5 / Sonoma 14 上 `SecKeychainSetSettings`（试图关闭自动上锁）直接卡在 securityd `mach_msg`，不可用。
+
+**决定**：
+
+1. **不做任何解锁/改设置调用**：新临时钥匙串天生解锁，直接导入 p12；`SecKeychainUnlock`、`SecKeychainSetSettings`、`SecKeychainDelete` 全部移除（退出只 unlink 文件）。
+2. **上锁即换库**：每次取身份前 `SecKeychainGetStatus`；非解锁态就 unlink 旧库、新建临时库、重导入 p12（全程无授权 UI）。identity 缓存带「换库代数」，换库即清空。
+3. **身份随库刷新**：客户端每次重连发现代数变化就重建 `nw_parameters`；host 每 15s 自检（换库则重建监听、重装 TLS 身份，传输队列上 `waitReady=NO`），`prepareForNextSession` 也会同步刷新；已建立的子连接不受影响（握手后 TLS 不再签名）。
+4. **传输队列零阻塞红线**：`m1.quic.transport` 上禁止任何可能等授权/等锁的调用；15s 存活探针在阻塞 >10s 时打印 `[致命] 队列阻塞` 供 soak/运维发现。
+5. **失败快报**：soak client 连续 3 轮未进 STREAMING 即 `SOAK_ABORTED` 退出；host 侧记录 `queue_stalled`/`agent_log_stalled`、宿主 `caffeinate` 防睡眠；分析脚本把这些计为 FAIL。
+
+**影响**：`M1QuicTransport` 新增 `refreshListenerForNextSession:` / `simulateKeychainLockForTesting`；`M1StreamSession prepareForNextSession` 接入刷新；`Tests/stream_session_selftest.m` 增加「强制上锁 → 重建监听 → 第 2 客户端接入」回归。NEG-05 的「每连接续解」作废。
+
+---
+
 ## 附：协议实现进度（2026-11-17）
 
 | 模块 | 状态 | 测试 |
